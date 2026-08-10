@@ -99,9 +99,12 @@ func TestHarnessSinkRejectsUnsafeSessionIDs(t *testing.T) {
 		}
 	}
 	for _, id := range []string{"sess-1", "a.b.c", "20260810_001"} {
-		if _, err := NewHarnessSink(t.TempDir(), id, ""); err != nil {
+		s, err := NewHarnessSink(t.TempDir(), id, "")
+		if err != nil {
 			t.Errorf("sessionID %q: unexpected error %v", id, err)
+			continue
 		}
+		s.Close()
 	}
 }
 
