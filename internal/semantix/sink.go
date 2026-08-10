@@ -63,8 +63,14 @@ func NewHarnessSink(dir, sessionID, firstUserText string) (*HarnessSink, error) 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("semantix sink: mkdir: %w", err)
 	}
-	f, err := os.OpenFile(filepath.Join(dir, sessionID+".jsonl"),
-		os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	path := filepath.Join(dir, sessionID+".jsonl")
+	// Refuse a pre-placed symlink: OpenFile(APPEND) would follow it and append
+	// session events into an attacker-chosen file. Lstat is cross-platform;
+	// the 0700 dir bounds the race window to same-user tampering.
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("semantix sink: %s is a symlink", path)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("semantix sink: open: %w", err)
 	}

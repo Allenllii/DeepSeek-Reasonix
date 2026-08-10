@@ -108,6 +108,17 @@ func TestHarnessSinkRejectsUnsafeSessionIDs(t *testing.T) {
 	}
 }
 
+func TestHarnessSinkRejectsSymlinkedTarget(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim.jsonl")
+	if err := os.Symlink(victim, filepath.Join(dir, "sess-1.jsonl")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if _, err := NewHarnessSink(dir, "sess-1", ""); err == nil {
+		t.Fatal("want error for symlinked target")
+	}
+}
+
 func TestHarnessSinkSkipsReasoning(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := NewHarnessSink(dir, "sess-2", "")
