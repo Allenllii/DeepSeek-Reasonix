@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"reasonix/internal/event"
@@ -52,9 +53,11 @@ type HarnessSink struct {
 // sessionID should be the agent's session id; firstUserText seeds the first
 // turn's user line.
 func NewHarnessSink(dir, sessionID, firstUserText string) (*HarnessSink, error) {
-	// sessionID flows into a filename: reject anything with path separators
-	// (filepath.Base round-trip) so a caller-supplied id cannot escape dir.
-	if filepath.Base(sessionID) != sessionID || sessionID == ".." || sessionID == "." || sessionID == "/" || sessionID == "" {
+	// sessionID flows into a filename: reject separators (/ and \ — the
+	// latter for Windows portability) and dot/empty ids so a caller-supplied
+	// id can never escape dir on any platform.
+	if sessionID == "" || sessionID == "." || sessionID == ".." || sessionID == "/" ||
+		strings.ContainsAny(sessionID, `/\`) {
 		return nil, fmt.Errorf("semantix sink: invalid sessionID %q", sessionID)
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {

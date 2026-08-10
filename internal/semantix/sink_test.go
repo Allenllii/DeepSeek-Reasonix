@@ -92,6 +92,19 @@ func TestHarnessSinkWritesKernelJSONL(t *testing.T) {
 	}
 }
 
+func TestHarnessSinkRejectsUnsafeSessionIDs(t *testing.T) {
+	for _, id := range []string{"", ".", "..", "/", "a/b", `a\b`, "../x", "x/.."} {
+		if _, err := NewHarnessSink(t.TempDir(), id, ""); err == nil {
+			t.Errorf("sessionID %q: want error", id)
+		}
+	}
+	for _, id := range []string{"sess-1", "a.b.c", "20260810_001"} {
+		if _, err := NewHarnessSink(t.TempDir(), id, ""); err != nil {
+			t.Errorf("sessionID %q: unexpected error %v", id, err)
+		}
+	}
+}
+
 func TestHarnessSinkSkipsReasoning(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := NewHarnessSink(dir, "sess-2", "")
