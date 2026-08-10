@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -121,6 +122,66 @@ func (a *Agent) singleCallSummary(ctx context.Context, res foldSummary, fold []p
 	summary, mode, usage, reqID, err := a.runCompactionSummary(ctx, fold, instructions)
 	res.Text, res.Mode, res.Usage, res.RequestID = summary, mode, usage, reqID
 	return res, err
+}
+
+// foldOrDegrade summarizes a fold and, on the automatic paths, converts a
+// summarizer failure into a mechanical fold. The telemetry it returns always
+// reports the original failure, even when the fold recovered from it.
+func (a *Agent) foldOrDegrade(ctx context.Context, trigger string, fold []provider.Message, instructions string, sourceTokens int) (foldSummary, CompactionTelemetry, error) {
+	res, err := a.foldToSummary(ctx, fold, instructions)
+	tele := compactionTelemetryFromSummary(trigger, a.CacheState(), sourceTokens, res)
+	if err == nil {
+		return res, tele, nil
+	}
+	cause := err.Error()
+	if res, err = a.degradeFoldSummary(res, trigger, fold, err); err != nil {
+		tele.Error = cause
+		return res, tele, err
+	}
+	tele = compactionTelemetryFromSummary(trigger, a.CacheState(), sourceTokens, res)
+	tele.Error = cause
+	return res, tele, nil
+}
+
+// mechanicalFoldDigest stands in for a digest the summarizer could not produce.
+// The commit that installs it archives the fold, so the marker points there
+// instead of implying the content is gone.
+func mechanicalFoldDigest(n int, archive string) string {
+	where := "."
+	if archive != "" {
+		where = " (archived to " + archive + ")."
+	}
+	return fmt.Sprintf("%d earlier message(s) were folded here to free context, but the automatic summary was unavailable%s Ask the user if you need details from before this point.", n, where)
+}
+
+// plannedArchivePath names the archive commitSummaryProjection will write for
+// this fold. The name is content-addressed, so it is known before the write.
+func (a *Agent) plannedArchivePath(fold []provider.Message) string {
+	if a.archiveDir == "" {
+		return ""
+	}
+	path, _, err := archiveContent(a.archiveDir, fold)
+	if err != nil {
+		return ""
+	}
+	return path
+}
+
+// degradeFoldSummary turns a summarizer failure into a mechanical fold on the
+// automatic paths, where nothing else can free the context and the turn would
+// strand above the force ratio. Manual and tool compaction keep the error: their
+// caller is present and can retry. Cancellation is never a summarizer failure.
+func (a *Agent) degradeFoldSummary(res foldSummary, trigger string, fold []provider.Message, cause error) (foldSummary, error) {
+	automatic := trigger == CompactionTriggerPressure || trigger == CompactionTriggerOverflow
+	if !automatic || errors.Is(cause, context.Canceled) {
+		return res, cause
+	}
+	a.sink.Emit(event.Event{Kind: event.Notice, Level: event.LevelWarn,
+		Text:   "Context was compacted without a generated summary.",
+		Detail: fmt.Sprintf("compaction summary unavailable (%v); folded mechanically", cause)})
+	res.Text = mechanicalFoldDigest(len(fold), a.plannedArchivePath(fold))
+	res.Mode = CompactionModeDegraded
+	return res, nil
 }
 
 // shortenFoldForSummary trades bulk for reach when a fold outgrows one call:

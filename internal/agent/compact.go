@@ -639,6 +639,21 @@ func summarizeToolArgs(args string) string {
 	return fmt.Sprintf("{%s} (%d keys)", strings.Join(keys, ", "), len(parsed))
 }
 
+// archiveContent renders msgs and names the file they hash to. The name is
+// derived from the content alone, so a caller can point at the archive before
+// the commit that writes it.
+func archiveContent(dir string, msgs []provider.Message) (string, []byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	for _, m := range msgs {
+		if err := enc.Encode(m); err != nil {
+			return "", nil, err
+		}
+	}
+	sum := sha256.Sum256(b.Bytes())
+	return filepath.Join(dir, "context-"+hex.EncodeToString(sum[:16])+".jsonl"), b.Bytes(), nil
+}
+
 // archiveMessages writes the dropped originals to a content-addressed .jsonl
 // (one message per line) under dir. Retrying the same failed/stale compaction
 // therefore reuses one archive instead of creating timestamp duplicates.
@@ -646,15 +661,10 @@ func archiveMessages(dir string, msgs []provider.Message) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	for _, m := range msgs {
-		if err := enc.Encode(m); err != nil {
-			return "", err
-		}
+	path, body, err := archiveContent(dir, msgs)
+	if err != nil {
+		return "", err
 	}
-	sum := sha256.Sum256(b.Bytes())
-	path := filepath.Join(dir, "context-"+hex.EncodeToString(sum[:16])+".jsonl")
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
 	} else if !os.IsNotExist(err) {
@@ -675,7 +685,7 @@ func archiveMessages(dir string, msgs []provider.Message) (string, error) {
 		_ = f.Close()
 		return "", err
 	}
-	if _, err := f.Write(b.Bytes()); err != nil {
+	if _, err := f.Write(body); err != nil {
 		_ = f.Close()
 		return "", err
 	}

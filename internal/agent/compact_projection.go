@@ -189,16 +189,13 @@ func (a *Agent) compressVisibleRange(
 		return result, nil
 	}
 
-	res, err := a.foldToSummary(ctx, prepared.fold, prepared.instructions)
-	summary := res.Text
-	tele := compactionTelemetryFromSummary(trigger, a.CacheState(), result.SourceTokens, res)
+	res, tele, err := a.foldOrDegrade(ctx, trigger, prepared.fold, prepared.instructions, result.SourceTokens)
 	if err != nil {
-		tele.Error = err.Error()
 		a.emitCompactionTelemetry(tele)
 		a.emitCompactionAborted(trigger)
 		return tool.CompressResult{}, err
 	}
-	summary, err = a.interceptCompactionComplete(ctx, summary)
+	summary, err := a.interceptCompactionComplete(ctx, res.Text)
 	if err != nil {
 		tele.Error = err.Error()
 		a.emitCompactionTelemetry(tele)
@@ -441,16 +438,13 @@ func (a *Agent) compactToProjection(ctx context.Context, trigger, instructions s
 	}
 
 	sourceTokens := a.estimatedPromptTokens(visibleInput)
-	res, err := a.foldToSummary(ctx, fold, instructions)
-	summary := res.Text
-	tele := compactionTelemetryFromSummary(trigger, a.CacheState(), sourceTokens, res)
+	res, tele, err := a.foldOrDegrade(ctx, trigger, fold, instructions, sourceTokens)
 	if err != nil {
-		tele.Error = err.Error()
 		a.emitCompactionTelemetry(tele)
 		a.emitCompactionAborted(trigger)
 		return CompactionNoop, err
 	}
-	summary, err = a.interceptCompactionComplete(ctx, summary)
+	summary, err := a.interceptCompactionComplete(ctx, res.Text)
 	if err != nil {
 		tele.Error = err.Error()
 		a.emitCompactionTelemetry(tele)
@@ -601,7 +595,7 @@ func (a *Agent) earlyUserTurns(region []provider.Message) []bool {
 }
 
 // runCompactionSummary tries native compaction first, then summarizeWithRetry.
-// On total failure it returns the error without a mechanical marker.
+// On total failure it returns the error; callers degrade to a mechanical fold.
 func (a *Agent) runCompactionSummary(ctx context.Context, fold []provider.Message, instructions string) (summary, mode string, usage *provider.Usage, providerReqID string, err error) {
 	if nc, ok := provider.AsNativeCompactor(a.prov); ok {
 		maxOut := 0
