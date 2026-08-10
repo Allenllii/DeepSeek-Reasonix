@@ -54,7 +54,7 @@ type HarnessSink struct {
 func NewHarnessSink(dir, sessionID, firstUserText string) (*HarnessSink, error) {
 	// sessionID flows into a filename: reject anything with path separators
 	// (filepath.Base round-trip) so a caller-supplied id cannot escape dir.
-	if filepath.Base(sessionID) != sessionID || sessionID == "." || sessionID == "/" || sessionID == "" {
+	if filepath.Base(sessionID) != sessionID || sessionID == ".." || sessionID == "." || sessionID == "/" || sessionID == "" {
 		return nil, fmt.Errorf("semantix sink: invalid sessionID %q", sessionID)
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
