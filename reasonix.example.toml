@@ -260,3 +260,13 @@ stalled_warning_seconds = 900   # warn once per background job after this many q
 # token      = ""          # pre-shared token for auth_mode = "token" (auto-generated if empty)
 # password_hash = ""       # bcrypt hash for auth_mode = "password". Generate with: reasonix serve --hash-password <password>
 # behind_proxy = false      # set true when behind a trusted reverse proxy (nginx, Caddy, etc.) that sets X-Forwarded-* headers
+
+# --- Semantix memory kernel (v0.3.0+) -------------------------------------
+# Wire the cross-session memory kernel into this agent. All fields are
+# optional; the harness degrades silently when the kernel is unavailable.
+[semantix]
+enabled       = true     # mirror session events to the kernel
+binary        = "semantix" # kernel CLI (part of the agent bundle; on PATH after install)
+inject        = true     # append the [semantix-reuse] block to the system prompt
+budget        = 4096     # L2 injection budget in bytes
+sessions_dir  = ".semantix/sessions"  # session JSONL mirror (feed to: semantix extract -input)
