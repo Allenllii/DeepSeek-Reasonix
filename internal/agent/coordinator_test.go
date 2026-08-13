@@ -98,19 +98,6 @@ func (g *coordinatorApprovalGate) RunWithPlannerApproval(ctx context.Context, _ 
 	return run(ctx)
 }
 
-type coordinatorDecisionGate struct {
-	calls  int
-	answer string
-}
-
-func (g *coordinatorDecisionGate) RunWithPlannerUserDecision(ctx context.Context, _ string, _ event.AskQuestion, run func(context.Context, string) error) error {
-	g.calls++
-	if strings.TrimSpace(g.answer) == "" {
-		return nil
-	}
-	return run(ctx, g.answer)
-}
-
 func TestCoordinatorBindsPlannerApprovalRequestBeforeExecutor(t *testing.T) {
 	planner := &mockProvider{name: "planner", chunks: []provider.Chunk{
 		{Type: provider.ChunkText, Text: "Plan:\n1. edit main.go\n\n是否批准这个方案？"},
@@ -215,142 +202,6 @@ func TestCoordinatorRunsExecutorAfterPlannerApproval(t *testing.T) {
 	}
 }
 
-func TestCoordinatorDoesNotTrustPlannerClaimedUserChoice(t *testing.T) {
-	planner := &mockProvider{name: "planner", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "用户已经选择方案二，可以按重构路径执行。"},
-		{Type: provider.ChunkDone},
-	}}
-	exec := &mockProvider{name: "executor", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "Should not run."},
-		{Type: provider.ChunkDone},
-	}}
-
-	executor := New(exec, tool.NewRegistry(), NewSession("exec-sys"), Options{}, event.Discard)
-	coord := NewCoordinator(planner, NewSession("planner-sys"), nil, nil, Options{}, executor, 0, event.Discard, nil)
-	gate := &coordinatorDecisionGate{}
-	coord.SetPlannerUserDecisionAsker(gate)
-
-	if err := coord.Run(context.Background(), "fix the bug"); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if gate.calls != 1 {
-		t.Fatalf("decision gate calls = %d, want 1 for planner-claimed user choice", gate.calls)
-	}
-	if got := len(exec.requests); got != 0 {
-		t.Fatalf("executor requests = %d, want none before real host user answer", got)
-	}
-}
-
-func TestCoordinatorBindsStructuredPlannerAskBlock(t *testing.T) {
-	planner := &mockProvider{name: "planner", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "Need a decision.\n<planner-ask>\nquestion: Which path should we use?\noption: Small patch\noption: Larger refactor\n</planner-ask>"},
-		{Type: provider.ChunkDone},
-	}}
-	exec := &mockProvider{name: "executor", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "Done."},
-		{Type: provider.ChunkDone},
-	}}
-
-	executor := New(exec, tool.NewRegistry(), NewSession("exec-sys"), Options{}, event.Discard)
-	coord := NewCoordinator(planner, NewSession("planner-sys"), nil, nil, Options{}, executor, 0, event.Discard, nil)
-	gate := &coordinatorDecisionGate{answer: "Small patch"}
-	coord.SetPlannerUserDecisionAsker(gate)
-
-	if err := coord.Run(context.Background(), "fix the bug"); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if gate.calls != 1 {
-		t.Fatalf("decision gate calls = %d, want 1", gate.calls)
-	}
-	if got := len(exec.requests); got == 0 {
-		t.Fatal("executor did not run after structured planner ask answer")
-	}
-	if got := lastUser(exec.requests[0]); !strings.Contains(got, "Host user answer to planner question") || !strings.Contains(got, "Small patch") {
-		t.Fatalf("executor handoff missing structured host answer:\n%s", got)
-	}
-}
-
-func TestCoordinatorBindsPlannerUserDecisionBeforeExecutor(t *testing.T) {
-	planner := &mockProvider{name: "planner", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "需要用户选择方案：\n方案一：小改当前逻辑\n方案二：重构控制流\n请选择哪个方案。"},
-		{Type: provider.ChunkDone},
-	}}
-	exec := &mockProvider{name: "executor", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "Should not run."},
-		{Type: provider.ChunkDone},
-	}}
-
-	executor := New(exec, tool.NewRegistry(), NewSession("exec-sys"), Options{}, event.Discard)
-	coord := NewCoordinator(planner, NewSession("planner-sys"), nil, nil, Options{}, executor, 0, event.Discard, nil)
-	gate := &coordinatorDecisionGate{}
-	coord.SetPlannerUserDecisionAsker(gate)
-
-	if err := coord.Run(context.Background(), "fix the bug"); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if gate.calls != 1 {
-		t.Fatalf("decision gate calls = %d, want 1", gate.calls)
-	}
-	if got := len(exec.requests); got != 0 {
-		t.Fatalf("executor requests = %d, want none before user decision", got)
-	}
-}
-
-func TestCoordinatorDoesNotAskForOrdinaryPlanVerificationWording(t *testing.T) {
-	planner := &mockProvider{name: "planner", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "Plan:\n1. 确认文件存在\n2. 修改 main.go\n3. 运行测试"},
-		{Type: provider.ChunkDone},
-	}}
-	exec := &mockProvider{name: "executor", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "Done."},
-		{Type: provider.ChunkDone},
-	}}
-
-	executor := New(exec, tool.NewRegistry(), NewSession("exec-sys"), Options{}, event.Discard)
-	coord := NewCoordinator(planner, NewSession("planner-sys"), nil, nil, Options{}, executor, 0, event.Discard, nil)
-	gate := &coordinatorDecisionGate{answer: "should not be used"}
-	coord.SetPlannerUserDecisionAsker(gate)
-
-	if err := coord.Run(context.Background(), "fix the bug"); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if gate.calls != 0 {
-		t.Fatalf("decision gate calls = %d, want no AskRequest for ordinary verification wording", gate.calls)
-	}
-	if got := len(exec.requests); got == 0 {
-		t.Fatal("executor should run for ordinary plan wording")
-	}
-}
-
-func TestCoordinatorPassesHostUserDecisionToExecutor(t *testing.T) {
-	planner := &mockProvider{name: "planner", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "需要用户选择方案：\n方案一：小改当前逻辑\n方案二：重构控制流\n请选择哪个方案。"},
-		{Type: provider.ChunkDone},
-	}}
-	exec := &mockProvider{name: "executor", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "Done."},
-		{Type: provider.ChunkDone},
-	}}
-
-	executor := New(exec, tool.NewRegistry(), NewSession("exec-sys"), Options{}, event.Discard)
-	coord := NewCoordinator(planner, NewSession("planner-sys"), nil, nil, Options{}, executor, 0, event.Discard, nil)
-	gate := &coordinatorDecisionGate{answer: "方案二：重构控制流"}
-	coord.SetPlannerUserDecisionAsker(gate)
-
-	if err := coord.Run(context.Background(), "fix the bug"); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if gate.calls != 1 {
-		t.Fatalf("decision gate calls = %d, want 1", gate.calls)
-	}
-	if got := len(exec.requests); got == 0 {
-		t.Fatal("executor did not run after user decision")
-	}
-	if got := lastUser(exec.requests[0]); !strings.Contains(got, "Host user answer to planner question") || !strings.Contains(got, "方案二") {
-		t.Fatalf("executor handoff missing host user answer:\n%s", got)
-	}
-}
-
 // TestHandoffTaskRecoversOriginalInput guards the dual-model auto-title path
 // (#3860): previews must surface the user's words, not handoff boilerplate.
 func TestHandoffTaskRecoversOriginalInput(t *testing.T) {
@@ -389,8 +240,8 @@ func TestCoordinatorSkipsPlannerForTrivialTurn(t *testing.T) {
 	if planner.lastReq.Messages != nil {
 		t.Error("planner should not be called for a skipped turn")
 	}
-	if got := lastUser(exec.lastReq); got != "what does this function do?" {
-		t.Errorf("executor saw %q, want the raw input with no plan handoff", got)
+	if got := lastUser(exec.lastReq); !strings.HasPrefix(got, "what does this function do?") || !strings.Contains(got, "<execution-policy") {
+		t.Errorf("executor saw %q, want the raw input with execution-policy and no plan handoff", got)
 	}
 	if n := len(plannerSess.Messages); n != 1 { // just the system message
 		t.Errorf("planner session has %d messages, want 1 (untouched)", n)
@@ -495,7 +346,7 @@ func TestCoordinatorPlanForApprovalDoesNotDependOnPlannerMarker(t *testing.T) {
 
 func TestCoordinatorPlanForApprovalHandsOffAfterApproval(t *testing.T) {
 	planner := &mockProvider{name: "planner", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "1. inspect auth\n2. migrate tokens"},
+		{Type: provider.ChunkText, Text: "1. inspect the module\n2. document the flow"},
 		{Type: provider.ChunkDone},
 	}}
 	exec := &mockProvider{name: "executor", chunks: []provider.Chunk{
@@ -513,7 +364,9 @@ func TestCoordinatorPlanForApprovalHandsOffAfterApproval(t *testing.T) {
 	approval := &coordinatorApprovalGate{allow: true}
 	coord.SetPlannerPlanApprover(approval)
 
-	if err := coord.Run(context.Background(), "plan auth migration, then wait for my approval"); err != nil {
+	// Conversational plan request: avoid mutation/security wording so elevated
+	// delivery readiness does not arm on the planner/approval handoff itself.
+	if err := coord.Run(context.Background(), "outline steps for the feature, then wait for my approval"); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if approval.calls != 1 {
@@ -522,7 +375,7 @@ func TestCoordinatorPlanForApprovalHandsOffAfterApproval(t *testing.T) {
 	if len(exec.requests) == 0 {
 		t.Fatal("executor did not run after approval")
 	}
-	if got := lastUser(exec.requests[0]); !strings.Contains(got, "migrate tokens") {
+	if got := lastUser(exec.requests[0]); !strings.Contains(got, "document the flow") {
 		t.Fatalf("executor handoff = %q, want approved planner output", got)
 	}
 }
@@ -1114,7 +967,7 @@ func TestCoordinatorSkipsExecutorWhenPlannerConcludesNoChanges(t *testing.T) {
 	if got := len(exec.requests); got != 0 {
 		t.Fatalf("executor requests = %d, want skip after no-op planner conclusion", got)
 	}
-	messages := executor.session.Messages
+	messages := executor.sess.conversation.Messages
 	if got := len(messages); got != 3 {
 		t.Fatalf("executor session messages = %d, want system + user + no-op assistant", got)
 	}
@@ -1401,11 +1254,11 @@ func TestDefaultPlannerPromptDefinesLightAndFullEvidenceContracts(t *testing.T) 
 	for _, want := range []string{
 		"depth=light",
 		"depth=full",
-		"verified touchpoints",
-		"candidate touchpoints",
+		"submit_plan",
 		"command-level verification",
-		"Label assumptions",
+		"assumptions",
 	} {
+		// The verified/candidate split is asserted where it is enforced: the schema.
 		if !strings.Contains(DefaultPlannerPrompt, want) {
 			t.Fatalf("DefaultPlannerPrompt missing %q planning contract", want)
 		}
@@ -1461,7 +1314,7 @@ func TestCoordinatorSkipsExecutorOnExplicitNoChangesMarker(t *testing.T) {
 	if got := len(exec.requests); got != 0 {
 		t.Fatalf("executor requests = %d, want skip on explicit [no_changes] marker", got)
 	}
-	messages := executor.session.Messages
+	messages := executor.sess.conversation.Messages
 	if got := len(messages); got != 3 {
 		t.Fatalf("executor session messages = %d, want system + user + no-op assistant", got)
 	}
@@ -1505,7 +1358,7 @@ func TestCoordinatorFallsBackToExecutorWhenPlannerFails(t *testing.T) {
 				t.Fatalf("executor requests = %d, want 1 fallback run", got)
 			}
 			got := lastUser(exec.requests[0])
-			if got != "fix the bug" || strings.Contains(got, "You are the executor now") {
+			if !strings.HasPrefix(got, "fix the bug") || strings.Contains(got, "You are the executor now") {
 				t.Fatalf("fallback executor input = %q, want the raw task without handoff boilerplate", got)
 			}
 			if n := len(plannerSess.Messages); n != 1 {
@@ -1922,7 +1775,7 @@ func TestCoordinatorPersistsDeniedPlanTurnToExecutorSession(t *testing.T) {
 	if len(exec.requests) != 0 {
 		t.Fatal("executor must not run when the plan is denied")
 	}
-	msgs := executor.session.Messages
+	msgs := executor.sess.conversation.Messages
 	if len(msgs) < 2 {
 		t.Fatalf("executor session messages = %d, want the denied turn persisted", len(msgs))
 	}
@@ -1942,43 +1795,6 @@ func TestCoordinatorPersistsDeniedPlanTurnToExecutorSession(t *testing.T) {
 	}
 	if !foundNotice {
 		t.Fatal("denied plan should emit a user-facing notice")
-	}
-}
-
-// TestCoordinatorPersistsUnansweredDecisionTurnToExecutorSession is the same
-// contract for the ask path: a cancelled/unanswered planner question must not
-// erase the turn from the persisted executor session.
-func TestCoordinatorPersistsUnansweredDecisionTurnToExecutorSession(t *testing.T) {
-	planner := &mockProvider{name: "planner", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "Plan draft.\n<planner-ask>\nquestion: Which database?\noption: sqlite\noption: postgres\n</planner-ask>"},
-		{Type: provider.ChunkDone},
-	}}
-	exec := &mockProvider{name: "executor", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "should not run"},
-		{Type: provider.ChunkDone},
-	}}
-	sink := &recordSink{}
-	executor := New(exec, tool.NewRegistry(), NewSession("exec-sys"), Options{}, sink)
-	coord := NewCoordinator(planner, NewSession("planner-sys"), nil, nil, Options{}, executor, 0, sink, nil)
-	gate := &coordinatorDecisionGate{answer: ""}
-	coord.SetPlannerUserDecisionAsker(gate)
-
-	if err := coord.Run(context.Background(), "set up storage"); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if gate.calls != 1 {
-		t.Fatalf("decision gate calls = %d, want 1", gate.calls)
-	}
-	if len(exec.requests) != 0 {
-		t.Fatal("executor must not run without a user answer")
-	}
-	msgs := executor.session.Messages
-	if len(msgs) < 2 {
-		t.Fatalf("executor session messages = %d, want the unanswered turn persisted", len(msgs))
-	}
-	last := msgs[len(msgs)-1]
-	if last.Role != provider.RoleAssistant || !strings.Contains(last.Content, plannerDecisionUnansweredNote) {
-		t.Fatalf("last executor message = %q, want plan with unanswered-decision note", last.Content)
 	}
 }
 
@@ -2007,33 +1823,5 @@ func TestCoordinatorSkipsApprovalGateForNegatedApprovalWording(t *testing.T) {
 	}
 	if len(exec.requests) == 0 {
 		t.Fatal("executor should run directly for negated approval wording")
-	}
-}
-
-// TestCoordinatorDoesNotAskForTargetConfirmationWording pins the pruned
-// decision phrases: ordinary verification wording such as "确认目标行为不变"
-// must not conjure an ask dialog.
-func TestCoordinatorDoesNotAskForTargetConfirmationWording(t *testing.T) {
-	planner := &mockProvider{name: "planner", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "Plan:\n1. 修改 handler.go\n2. 运行测试确认目标行为不变\n3. 更新用户选择器组件"},
-		{Type: provider.ChunkDone},
-	}}
-	exec := &mockProvider{name: "executor", chunks: []provider.Chunk{
-		{Type: provider.ChunkText, Text: "Done."},
-		{Type: provider.ChunkDone},
-	}}
-	executor := New(exec, tool.NewRegistry(), NewSession("exec-sys"), Options{}, event.Discard)
-	coord := NewCoordinator(planner, NewSession("planner-sys"), nil, nil, Options{}, executor, 0, event.Discard, nil)
-	gate := &coordinatorDecisionGate{answer: "should not be used"}
-	coord.SetPlannerUserDecisionAsker(gate)
-
-	if err := coord.Run(context.Background(), "refactor handler"); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if gate.calls != 0 {
-		t.Fatalf("decision gate calls = %d, want 0 for ordinary verification wording", gate.calls)
-	}
-	if len(exec.requests) == 0 {
-		t.Fatal("executor should run for ordinary plan wording")
 	}
 }

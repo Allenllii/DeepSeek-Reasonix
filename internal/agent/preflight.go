@@ -17,13 +17,13 @@ var ErrCompactionRequired = errors.New("context exceeds provider limit and compa
 // projection plus any post-projection appends, otherwise the full canonical
 // transcript. LocalOnly stripping still happens in prepareSamplingRequest.
 func (a *Agent) modelVisibleMessages() []provider.Message {
-	if a == nil || a.session == nil {
+	if a == nil || a.sess.conversation == nil {
 		return nil
 	}
-	msgs, version := a.session.snapshotMessagesVersion()
-	a.compactionMu.Lock()
-	st := a.compactionState
-	a.compactionMu.Unlock()
+	msgs, version := a.sess.conversation.snapshotMessagesVersion()
+	a.sess.compactionMu.Lock()
+	st := a.sess.compactionState
+	a.sess.compactionMu.Unlock()
 	if projectionValid(st, msgs, version, a.currentPromptCacheKey()) {
 		if visible := modelVisibleFromProjection(st.Projection, msgs); len(visible) > 0 {
 			return visible
@@ -36,9 +36,9 @@ func (a *Agent) currentProjectionVersion() uint64 {
 	if a == nil {
 		return 0
 	}
-	a.compactionMu.Lock()
-	defer a.compactionMu.Unlock()
-	return a.compactionState.Projection.ProjectionVersion
+	a.sess.compactionMu.Lock()
+	defer a.sess.compactionMu.Unlock()
+	return a.sess.compactionState.Projection.ProjectionVersion
 }
 
 // currentPromptCacheKey is the lineage key for the bound session + model.
@@ -46,14 +46,13 @@ func (a *Agent) currentPromptCacheKey() string {
 	if a == nil {
 		return ""
 	}
-	a.compactionMu.Lock()
-	defer a.compactionMu.Unlock()
+	a.sess.compactionMu.Lock()
+	defer a.sess.compactionMu.Unlock()
 	return a.currentPromptCacheKeyLocked()
 }
 
 func (a *Agent) currentPromptCacheKeyLocked() string {
-	key := promptCacheKey(a.workspaceID, BranchID(a.sessionPath), a.modelRef)
-	return key + a.contextEditingLineageSuffixLocked()
+	return promptCacheKey(a.workspaceID, BranchID(a.sess.path), a.modelRef)
 }
 
 // InvalidateProjection drops the in-memory and on-disk projection after
@@ -62,13 +61,13 @@ func (a *Agent) InvalidateProjection() {
 	if a == nil {
 		return
 	}
-	a.compactionMu.Lock()
-	path := a.sessionPath
-	a.compactionState = CompactionState{}
-	a.compactionMu.Unlock()
-	a.compactStuck = false
-	a.consecutiveCompacts = 0
-	a.lastCompactionTurn.Store(0)
+	a.sess.compactionMu.Lock()
+	path := a.sess.path
+	a.sess.compactionState = CompactionState{}
+	a.sess.compactionMu.Unlock()
+	a.sess.compaction.stuck = false
+	a.sess.compaction.consecutive = 0
+	a.sess.compaction.lastTurn.Store(0)
 	if path != "" {
 		if err := RemoveCompactionState(path); err != nil {
 			slog.Warn("agent: remove context projection", "err", err)
@@ -84,15 +83,11 @@ func (a *Agent) LoadProjectionSidecar(sessionPath string) {
 	if a == nil {
 		return
 	}
-	_, effective, policyVersion := resolveContextEditing(a.requestedContextEditing, a.prov)
-	a.compactionMu.Lock()
-	a.sessionPath = sessionPath
-	a.contextEditing = effective
-	a.contextEditingPolicyVersion = policyVersion
-	a.compactionState = CompactionState{}
-	a.compactionMu.Unlock()
-	a.nativeContextEditingAccepted.Store(false)
-	a.contextEditingRuntimeFallback.Store(false)
+	a.sess.compactionMu.Lock()
+	a.sess.path = sessionPath
+	a.sess.compactionState = CompactionState{}
+	a.sess.checkpointState = "none"
+	a.sess.compactionMu.Unlock()
 	if sessionPath == "" {
 		a.resetCompactionState()
 		return
@@ -108,33 +103,94 @@ func (a *Agent) LoadProjectionSidecar(sessionPath string) {
 		a.resetCompactionState()
 		return
 	}
-	a.compactionMu.Lock()
-	if st.ContextEditingFallbackLocal && !st.NativeContextEditingAccepted && a.contextEditing == "native" {
-		a.contextEditing = "local"
-		a.contextEditingRuntimeFallback.Store(true)
-	}
-	// Fail closed: known lineage requires an exact stored key (including
-	// rejecting blank keys on early sidecars written before this field).
+	a.sess.compactionMu.Lock()
 	key := a.currentPromptCacheKeyLocked()
-	if (key != "" && st.PromptCacheKey != key) ||
-		(st.Projection.CoveredPrefixHash == "" && st.BlockedInputHash == "" &&
-			!st.ContextEditingFallbackLocal && !st.NativeContextEditingAccepted) {
-		a.contextEditing = effective
-		a.contextEditingPolicyVersion = policyVersion
-		a.compactionState = CompactionState{}
-		a.contextEditingRuntimeFallback.Store(false)
-		a.compactionMu.Unlock()
+	normalized, keyOK := lineageKeyCompatible(st.PromptCacheKey, key)
+	// Keep receipt-only blocked/failed sidecars (no projection body) and legacy
+	// top-level BlockedInputHash so generation-scoped suppressions survive restart.
+	hasMaintenanceSignal := st.Projection.CoveredPrefixHash != "" ||
+		st.BlockedInputHash != "" ||
+		(st.LastReceipt != nil && (st.LastReceipt.Status == "blocked" || st.LastReceipt.Status == "failed" ||
+			st.LastReceipt.Status == "applied"))
+	if key != "" && !keyOK {
+		// Lineage key changed (upgrade, model/workspace switch). Rebind when
+		// the projection body still matches the canonical covered prefix.
+		var msgs []provider.Message
+		var version uint64
+		if a.sess.conversation != nil {
+			msgs, version = a.sess.conversation.snapshotMessagesVersion()
+		}
+		if projectionContentValid(st, msgs, version) {
+			normalized, keyOK = key, true
+		}
+	}
+	if (key != "" && !keyOK) || !hasMaintenanceSignal {
+		a.sess.compactionState = CompactionState{}
+		a.sess.checkpointState = "none"
+		a.sess.compactionMu.Unlock()
 		return
 	}
-	a.compactionState = st
-	a.compactionMu.Unlock()
-	a.nativeContextEditingAccepted.Store(st.NativeContextEditingAccepted)
+	// Only rewrite legacy native-editing lineage keys; exact matches stay pure-read.
+	needsNormalization := false
+	if keyOK && key != "" && normalized != st.PromptCacheKey {
+		st.PromptCacheKey = normalized
+		needsNormalization = true
+	}
+	// Only mark restored when the projection still matches the transcript.
+	var msgs []provider.Message
+	var version uint64
+	if a.sess.conversation != nil {
+		msgs, version = a.sess.conversation.snapshotMessagesVersion()
+	}
+	valid := len(st.Projection.Messages) > 0 && projectionValid(st, msgs, version, key)
+	if !valid && len(st.Projection.Messages) > 0 {
+		// Keep blocked receipts / telemetry; drop unusable projection body.
+		st.Projection = ContextProjection{}
+	}
+	a.sess.compactionState = st
+	if valid {
+		a.sess.checkpointState = "restored"
+		if needsNormalization {
+			if err := a.persistCompactionStateLocked(); err != nil {
+				slog.Warn("agent: persist normalized projection lineage", "err", err)
+			}
+		}
+	} else {
+		a.sess.checkpointState = "none"
+	}
+	a.sess.compactionMu.Unlock()
+}
+
+// lineageKeyCompatible reports whether a stored PromptCacheKey still belongs to
+// the current session/model lineage. Legacy native context-editing keys used a
+// "|context-editing-native-..." suffix on an otherwise matching base key.
+func lineageKeyCompatible(stored, current string) (normalized string, ok bool) {
+	stored, current = strings.TrimSpace(stored), strings.TrimSpace(current)
+	if current == "" {
+		// Unknown current lineage: accept any stored key as-is.
+		return stored, true
+	}
+	if stored == "" {
+		return "", false
+	}
+	if stored == current {
+		return current, true
+	}
+	const nativeSuffix = "|context-editing-native"
+	if strings.HasPrefix(stored, current+nativeSuffix) {
+		return current, true
+	}
+	if i := strings.Index(stored, nativeSuffix); i > 0 && stored[:i] == current {
+		return current, true
+	}
+	return "", false
 }
 
 func (a *Agent) resetCompactionState() {
-	a.compactionMu.Lock()
-	a.compactionState = CompactionState{}
-	a.compactionMu.Unlock()
+	a.sess.compactionMu.Lock()
+	a.sess.compactionState = CompactionState{}
+	a.sess.checkpointState = "none"
+	a.sess.compactionMu.Unlock()
 }
 
 // BindSessionPath rebinds projection persistence to path. When loadSidecar is
@@ -148,19 +204,15 @@ func (a *Agent) BindSessionPath(path string, loadSidecar bool) {
 		a.LoadProjectionSidecar(path)
 		return
 	}
-	_, effective, policyVersion := resolveContextEditing(a.requestedContextEditing, a.prov)
-	a.compactionMu.Lock()
-	a.sessionPath = path
-	a.contextEditing = effective
-	a.contextEditingPolicyVersion = policyVersion
-	a.compactionState = CompactionState{}
-	a.cacheState = CacheStateUnknown
-	a.compactionMu.Unlock()
-	a.nativeContextEditingAccepted.Store(false)
-	a.contextEditingRuntimeFallback.Store(false)
-	a.compactStuck = false
-	a.consecutiveCompacts = 0
-	a.lastCompactionTurn.Store(0)
+	a.sess.compactionMu.Lock()
+	a.sess.path = path
+	a.sess.compactionState = CompactionState{}
+	a.sess.checkpointState = "none"
+	a.sess.cacheState = CacheStateUnknown
+	a.sess.compactionMu.Unlock()
+	a.sess.compaction.stuck = false
+	a.sess.compaction.consecutive = 0
+	a.sess.compaction.lastTurn.Store(0)
 }
 
 // SetSessionPath binds the transcript path used for projection persistence.
@@ -168,9 +220,9 @@ func (a *Agent) SetSessionPath(path string) {
 	if a == nil {
 		return
 	}
-	a.compactionMu.Lock()
-	a.sessionPath = path
-	a.compactionMu.Unlock()
+	a.sess.compactionMu.Lock()
+	a.sess.path = path
+	a.sess.compactionMu.Unlock()
 }
 
 // SessionPath returns the bound transcript path.
@@ -178,9 +230,9 @@ func (a *Agent) SessionPath() string {
 	if a == nil {
 		return ""
 	}
-	a.compactionMu.Lock()
-	defer a.compactionMu.Unlock()
-	return a.sessionPath
+	a.sess.compactionMu.Lock()
+	defer a.sess.compactionMu.Unlock()
+	return a.sess.path
 }
 
 // SetCacheState records the resume-time cache estimate without rewriting history.
@@ -193,14 +245,14 @@ func (a *Agent) SetCacheState(state string) {
 	default:
 		state = CacheStateUnknown
 	}
-	a.compactionMu.Lock()
-	defer a.compactionMu.Unlock()
-	a.cacheState = state
-	if a.compactionState.SchemaVersion == 0 && len(a.compactionState.Projection.Messages) == 0 {
-		a.compactionState.SchemaVersion = compactionStateSchemaCurrent
+	a.sess.compactionMu.Lock()
+	defer a.sess.compactionMu.Unlock()
+	a.sess.cacheState = state
+	if a.sess.compactionState.SchemaVersion == 0 && len(a.sess.compactionState.Projection.Messages) == 0 {
+		a.sess.compactionState.SchemaVersion = compactionStateSchemaCurrent
 	}
-	a.compactionState.LastCacheState = state
-	a.compactionState.UpdatedAt = time.Now().UTC()
+	a.sess.compactionState.LastCacheState = state
+	a.sess.compactionState.UpdatedAt = time.Now().UTC()
 }
 
 // CacheState returns the last estimated cache warm/cold/unknown label.
@@ -208,81 +260,19 @@ func (a *Agent) CacheState() string {
 	if a == nil {
 		return CacheStateUnknown
 	}
-	a.compactionMu.Lock()
-	defer a.compactionMu.Unlock()
-	if a.cacheState == "" {
+	a.sess.compactionMu.Lock()
+	defer a.sess.compactionMu.Unlock()
+	if a.sess.cacheState == "" {
 		return CacheStateUnknown
 	}
-	return a.cacheState
+	return a.sess.cacheState
 }
 
 func (a *Agent) persistCompactionStateLocked() error {
-	if a.sessionPath == "" {
+	if a.sess.path == "" {
 		return nil
 	}
-	return SaveCompactionState(a.sessionPath, a.compactionState)
-}
-
-// applyToolResultMaintenanceView returns a copy of msgs with stale tool results
-// snipped or pruned. The canonical transcript is never modified.
-func (a *Agent) applyToolResultMaintenanceView(msgs []provider.Message, mode toolResultMaintenanceMode) ([]provider.Message, PruneStats) {
-	st := PruneStats{Mode: mode}
-	if a.contextWindow <= 0 || len(msgs) == 0 {
-		return msgs, st
-	}
-	st.InputHash = providerVisibleFingerprint(provider.ModelMessages(msgs))
-	head, start, ok := a.planCompaction(msgs, 1)
-	if !ok {
-		if mode != toolResultPrune {
-			return msgs, st
-		}
-		head = 1
-		start = len(msgs) - a.recentKeep
-		if start < head {
-			return msgs, st
-		}
-	}
-	next := append([]provider.Message(nil), msgs...)
-	changed := false
-	for i := head; i < start; i++ {
-		m := next[i]
-		if !shouldMaintainToolResult(m, mode) {
-			continue
-		}
-		if a.keepPolicy&KeepErrors != 0 && isErrorMessage(m) {
-			continue
-		}
-		replacement := rewriteToolResult(m, mode, "projection-view", a.snipStrategyFor(m.Name))
-		if replacement == m.Content {
-			continue
-		}
-		st.SavedChars += len(m.Content) - len(replacement)
-		m.Content = replacement
-		next[i] = m
-		st.Results++
-		changed = true
-	}
-	if !changed {
-		return msgs, st
-	}
-	return next, st
-}
-
-// installProjectionIfCurrent closes the compare-and-install window for
-// maintenance callers that performed network work from an earlier snapshot.
-func (a *Agent) installProjectionIfCurrent(st CompactionState, projectionVersion, generation uint64) error {
-	a.compactionMu.Lock()
-	defer a.compactionMu.Unlock()
-	if a.compactionState.Projection.ProjectionVersion != projectionVersion || a.compactionState.Generation != generation {
-		return errCompressStaleContext
-	}
-	prev := a.compactionState
-	a.compactionState = st
-	if err := a.persistCompactionStateLocked(); err != nil {
-		a.compactionState = prev
-		return err
-	}
-	return nil
+	return SaveCompactionState(a.sess.path, a.sess.compactionState)
 }
 
 // promptCacheKey builds a stable lineage key for session + model identity.

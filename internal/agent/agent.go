@@ -15,6 +15,7 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 
 	"reasonix/internal/ablation"
+	"reasonix/internal/agentpreset"
 	"reasonix/internal/capability"
 	"reasonix/internal/checkpoint"
 	"reasonix/internal/diff"
@@ -25,10 +26,12 @@ import (
 	"reasonix/internal/jobs"
 	"reasonix/internal/memory"
 	"reasonix/internal/nilutil"
+	"reasonix/internal/plancontract"
 	"reasonix/internal/planmode"
 	"reasonix/internal/provider"
 	"reasonix/internal/sandbox"
 	"reasonix/internal/shellparse"
+	"reasonix/internal/taskpolicy"
 	"reasonix/internal/tool"
 	"reasonix/internal/workspacelease"
 )
@@ -147,13 +150,13 @@ func (a *Agent) withAgentContext(ctx context.Context) context.Context {
 	if a == nil {
 		return ctx
 	}
-	if a.jobs != nil {
-		ctx = jobs.WithManager(ctx, a.jobs)
+	if a.svc.jobs != nil {
+		ctx = jobs.WithManager(ctx, a.svc.jobs)
 	} else {
 		ctx = jobs.WithoutManager(ctx)
 	}
-	if a.memQueue != nil {
-		ctx = memory.WithQueue(ctx, a.memQueue)
+	if a.svc.memQueue != nil {
+		ctx = memory.WithQueue(ctx, a.svc.memQueue)
 	} else {
 		ctx = memory.WithoutQueue(ctx)
 	}
@@ -278,70 +281,22 @@ type ToolHooks interface {
 // Agent drives a single task: a Provider, a tool Registry, and a Session wired
 // into the main loop.
 type Agent struct {
-	prov               provider.Provider
-	tools              *tool.Registry
-	session            *Session
-	sessMu             sync.Mutex // guards the session pointer for external Session()/SetSession
-	maxSteps           int
-	maxStepsKey        string
-	reasoningByteLimit int
-	maxOutputTokens    int
+	agentConfig
+	// svc are the collaborators this agent talks to; see services.go.
+	svc agentServices
+	// sess is the state one conversation owns; SetSession restarts it. See
+	// sessionstate.go.
+	sess sessionRuntime
 	// executorHandoffGuard is enabled by Coordinator only for the executor agent.
 	executorHandoffGuard bool
-	temperature          float64
-	pricing              *provider.Pricing
-	usageSource          string
-	modelRef             string
 	responseLanguage     atomic.Value // string: auto|zh|en
 	reasoningLanguage    atomic.Value // string: auto|zh|en
 
-	// sink receives the turn's typed event stream (reasoning/text deltas, tool
-	// dispatch/results, usage, notices). Frontends decide how to render it;
-	// never nil because New defaults it to event.Discard.
-	sink                event.Sink
 	requireVisibleFinal bool // internal callers require final Content
-	// lastUsage caches the latest provider telemetry for the CLI context gauge.
-	// The run loop writes it while a frontend reads it, so it is atomic.
-	lastUsage atomic.Pointer[provider.Usage]
-	outputBudgetState
 
-	// sessCacheHit/sessCacheMiss accumulate cache tokens across every API call
-	// this session, so frontends can show the aggregate hit-rate (Σhit/Σ(hit+miss))
-	// — a steadier, cost-oriented number than the single-turn rate. They are NOT
-	// reset on compaction, so the aggregate never craters when the model-visible
-	// prefix is summarized away. Atomic: the run
-	// loop accumulates them while the status line reads them.
-	sessCacheHit  atomic.Int64
-	sessCacheMiss atomic.Int64
-
-	// lastPrefixShape records the previous provider request's cacheable prefix
-	// so usage events can explain prefix churn on the next request.
-	lastPrefixShape     PrefixShape
-	haveLastPrefixShape bool
-
-	// warnedMissingToolCallReasoning marks one active missing-reasoning incident
-	// within this agent. The legacy name is retained because the persisted state
-	// predates silent recovery; it now gates one automatic retry rather than a
-	// user-visible warning. A healthy tool-call turn clears it. Loop-owned;
-	// reset by SetSession.
-	warnedMissingToolCallReasoning bool
-	// missingReasoningWarnStateChecked avoids a file transaction on every
-	// healthy tool-call turn. It resets with the session so a new Agent can
-	// continue or confirm an incident persisted by an earlier process.
-	missingReasoningWarnStateChecked bool
-	// missingReasoningHealthyStreak provides the same three-turn anti-flapping
-	// policy when no cross-process state directory is configured.
-	missingReasoningHealthyStreak int
-	// missingReasoningWarnPendingResolveAt keeps a healthy observation retryable
-	// when its state write fails. The next missing turn retries that watermark
-	// before consulting the persisted incident and otherwise fails visible.
-	missingReasoningWarnPendingResolveAt time.Time
-
-	// missingReasoningWarnState rate-limits recovery retries across sessions and
-	// processes by an opaque provider-configuration fingerprint (#7059). The
-	// legacy type/file names preserve the on-disk v2 contract. nil (no dir in
-	// Options) keeps in-memory active-incident gating only.
-	missingReasoningWarnState *missingReasoningWarnState
+	// unwrittenResolve is the resolve watermark a failed state write still owes.
+	// It outlives the conversation, which is why it is not in sessionRuntime.
+	unwrittenResolve unwrittenResolve
 
 	// planMode enables planning workflow instructions and explicit phase opt-outs.
 	// It does not replace the permission or sandbox boundary. The system prompt and
@@ -353,12 +308,12 @@ type Agent struct {
 	// for the agent's lifetime and validates proxy calls after resolution.
 	readOnlyExecution bool
 
-	// mutationDependencyBarrier is set for the remainder of a provider tool
-	// batch after any mutating call fails or is blocked. executeOne re-checks
-	// it after proxy resolution so use_capability cannot bypass the barrier by
-	// advertising schema-level ReadOnly()==true. Parallel read-only segments
-	// never set it. Cleared at the start of each executeBatch.
-	mutationDependencyBarrier atomic.Bool
+	// mutationDependencyBarrier records the first durable-state write that
+	// failed or was blocked in the current provider tool batch. executeOne
+	// re-checks it after proxy resolution so use_capability cannot bypass the
+	// barrier by advertising schema-level ReadOnly()==true. The pointed-to
+	// cause is immutable and contains no arguments, paths, or remote addresses.
+	mutationDependencyBarrier atomic.Pointer[mutationBarrierCause]
 
 	// plannerMCPExecution relaxes the strict read-only MCP boundary for the
 	// two-model Planner only: authorized, non-destructive MCP targets may run
@@ -367,89 +322,18 @@ type Agent struct {
 	// false and still require readOnlyHint.
 	plannerMCPExecution bool
 
-	// gate, when non-nil, is the per-call permission gate for both standard and
-	// Plan workflows. nil disables gating entirely.
-	gate Gate
+	// recovery is who this agent is to the shared gate above.
+	recovery recoveryIdentity
 
-	// extensions, when non-nil, is the frozen Extension Protocol v2 dispatcher
-	// for this controller generation. The run loop consults it at the
-	// agent-side intercept points (see extensions.go); nil means no runtime
-	// packages are installed and every point passes through byte-identically.
-	extensions *dispatch.Dispatcher
-
-	// recoveryGate, when non-nil, is the Auto Guard boundary for Auto mode.
-	// Shared by root and sub-agents for the same controller task. nil disables
-	// recovery checks (Ask/YOLO, headless without wiring, or feature off).
-	recoveryGate RecoveryGate
-	// recoveryAgentID labels this agent on recovery cards (empty = root).
-	recoveryAgentID string
-	// recoveryTaskID isolates recovery state across concurrent top-level tasks.
-	// Empty shares the root task bucket.
-	recoveryTaskID string
-	// recoveryRunSeq gives ordinary (non-goal) runs a collision-free host scope.
-	// Goal runs use their stable delivery scope instead.
-	recoveryRunSeq atomic.Uint64
-
-	// planModeReadOnlyTrust is retained for legacy controller wiring. The main
-	// Plan execution path no longer consults it.
-	planModeReadOnlyTrust PlanModeReadOnlyTrustGate
-
-	// sandboxEscapeApprover, when non-nil, can ask the user whether one shell
-	// command may rerun unconfined after the OS sandbox failed to start.
-	sandboxEscapeApprover sandbox.EscapeApprover
-
-	// configWriteApprover, when non-nil, can ask the user whether a file tool
-	// may write a Reasonix-managed config file outside the workspace roots.
-	configWriteApprover tool.ConfigWriteApprover
-
-	// hooks, when non-nil, fires PreToolUse / PostToolUse shell hooks around each
-	// tool call. nil disables hook firing.
-	hooks ToolHooks
-
-	// asker, when non-nil, lets the `ask` tool put questions to the user. nil in
-	// headless runs (no interactive user). Set via SetAsker.
-	asker Asker
-
-	// onPreEdit, when non-nil, is called with a writer tool's previewed change
-	// just before it runs — the seam the checkpoint store uses to snapshot a
-	// file's pre-edit content. Only fires for non-ReadOnly tools that implement
-	// tool.Previewer (so bash, whose targets are unknowable, is never tracked).
-	// Set via SetPreEditHook. Prefer mutationObserver when both are set.
-	onPreEdit func(diff.Change)
-
-	// mutationObserver is the host-side unified file mutation observer. It
-	// captures preimages before tools run and after-fingerprints regardless of
-	// success/failure. Passed through Options to sub-agents; never changes
-	// provider-visible tool schemas or prompts.
-	mutationObserver *checkpoint.MutationObserver
-
-	// jobs, when non-nil, is the session's background-job manager. executeOne
-	// stamps it onto each tool call's context so the background tools (bash
-	// run_in_background, task run_in_background, bash_output/kill_shell/wait) can
-	// reach it. nil leaves those tools to degrade gracefully.
-	jobs *jobs.Manager
-
-	// writeScheduler coordinates parent-agent writes against background
-	// subagent write claims. Set on the parent executor only (subagentDepth 0);
-	// reservation is taken around Execute so late-loaded MCP/Economy tools are
-	// covered without registry wrapping. Provider-visible schemas are unchanged.
-	writeScheduler *SubagentScheduler
 	// writeWorkspaceRoot is the workspace used to normalize parent write
 	// reservations when writeScheduler is set.
-	writeWorkspaceRoot string
 
-	// workspaceLease is shared by every writer-capable agent in one Delivery
-	// session. It is acquired lazily on the first mutation and held through the
-	// final participating run/background job so verification remains isolated.
-	workspaceLease *workspacelease.Owner
-
-	// steerQueue holds mid-turn user messages queued while the agent is
-	// running. Each is consumed once per loop iteration, persisted to the
-	// session for history replay, and sent to the model as guidance (not a
-	// new task). Cache miss for the next API call is unavoidable but limited
-	// to one call — the prefix stays stable otherwise.
+	// steerQueue holds mid-turn guidance admitted while the agent is running.
+	// Entries keep a durable inbox item ID plus a loader so full bodies are not
+	// retained in the agent heap beyond need. Cache miss for the next API call
+	// is unavoidable but limited to one call — the prefix stays stable otherwise.
 	steerMu       sync.Mutex
-	steerQueue    []string
+	steerQueue    []steerEntry
 	steerConsumed bool
 	// steerRunActive is true while Run is executing. Steer only queues while
 	// it is set; once the turn's exit flush has drained the queue, later
@@ -457,17 +341,13 @@ type Agent struct {
 	// instead of leaving them in a queue no loop will ever consume.
 	steerRunActive bool
 
-	// evidence is a per-user-turn ledger of host-observed tool receipts. It lets
-	// complete_step validate that cited evidence happened before the claim.
-	evidence *evidence.Ledger
+	// task is the state shared by every Run continuing one delivery scope: the
+	// receipt ledger complete_step validates citations against, the spend that
+	// outlives a single Run, and the guards keyed to the task rather than the
+	// turn. See taskstate.go.
+	task taskRuntime
 
-	// todoState is the host's canonical task list: the latest successful
-	// todo_write with completions applied by complete_step. Unlike the per-turn
-	// ledger it survives turn boundaries and compaction (it never rides in the
-	// prompt), so the final-answer gate still sees an unfinished plan a later
-	// turn would otherwise hide. Rebuilt from the session in SetSession.
-	todoMu    sync.Mutex
-	todoState []evidence.TodoItem
+	planContract *plancontract.Plan // approved plan this turn executes, if any
 
 	// hostAdvanceSeq guarantees unique tool IDs across turns: every
 	// emitTodoState call increments it so the frontend always sees a fresh
@@ -479,147 +359,49 @@ type Agent struct {
 	projectChecks []instruction.VerifyCheck
 
 	// deliveryProfile enables the runtime-enforced delivery contract. The stable
-	// profile prompt explains intent; these fields are host state and never enter
-	// the provider-cached prefix. deliveryScopeID and deliveryCheckpoint survive
-	// turns while a stable delivery scope continues; the per-turn expectations
-	// live in perTurnState.
-	deliveryProfile    bool
-	deliveryScopeID    string
-	deliveryCheckpoint evidence.DeliveryCheckpoint
+	// profile prompt explains intent; this is host state and never enters the
+	// provider-cached prefix. The scope ID and checkpoint it works against live
+	// in task; the per-turn expectations live in turn.
+	// When agentPreset is set, deliveryProfile is derived for baseline Delivery
+	// and may be elevated per-turn by TaskPolicy (e.g. Light high-risk).
+	deliveryProfile bool
 
-	// perTurnState groups the host flags that are valid for exactly one
-	// Agent.Run. beginRunTurn zeroes the whole struct in one assignment, so a
-	// field added here can never be forgotten in the reset; state that must
-	// survive turns stays directly on Agent.
-	perTurnState
+	// agentPreset is the session role setting. Atomic so SetAgentPreset can
+	// update subsequent turns without rebuilding the agent.
+	agentPreset atomic.Value // string light|balanced|delivery
+
+	// turn is the state of the Run currently executing; beginRunTurn replaces
+	// it wholesale. See turnruntime.go.
+	turn turnRuntime
 
 	// ablation names the subsystems a benchmark arm switched off. The zero value
 	// is the control arm.
 	ablation ablation.Set
 
-	// classifierTaskText is the host-trusted task text for delivery intent
-	// classification, set by sub-agent spawners whose Run input carries host
-	// framing. Empty means classify the raw input verbatim.
-	classifierTaskText string
-
-	// preserveEvidenceOnce makes the next Run keep the turn evidence ledger
-	// instead of resetting it. RunSubAgentWithSession sets it before a
-	// review_report completion nudge so the retry can cite the read receipts
-	// the subagent already earned; consumed (cleared) by that Run.
-	preserveEvidenceOnce bool
-	// deliveryRecoveryPending is armed only when this agent exhausts final
-	// readiness. An explicit host recovery action can consume it to preserve the
-	// failed turn's receipts once; an ordinary user turn still resets evidence.
-	deliveryRecoveryPending bool
+	// pending is what an external caller arms before the next Run; see
+	// turnruntime.go.
+	pending pendingTurn
 
 	// capabilityLedger tracks require/prefer outcomes for this user turn only.
 	// Never serialized into prompts or session state.
 	capabilityLedger *capability.Ledger
 	// capabilityAudit accumulates non-persisted routing/proxy counters.
 	capabilityAudit *capability.Audit
-	// lastCapabilityGate tracks prefer-reminder state across final-answer retries.
-	capabilityPreferReminded bool
-	// capabilityRequireMissSeen / capabilityPreferMissSeen remember that the
-	// final gate reported a miss earlier this turn, so a later clean gate is
-	// audited as a recovery. Reset per turn in SeedCapabilityRoute.
-	capabilityRequireMissSeen bool
-	capabilityPreferMissSeen  bool
-	// pendingReviewWarnings are warn-level findings to surface in the final summary.
-	pendingReviewWarnings []string
-
-	// memQueue, when non-nil, lets the remember/forget tools fold a turn-tail note
-	// about a just-made memory change into the next turn, so it applies this
-	// session without touching the cache-stable prefix. Set via SetMemoryQueue.
-	memQueue memory.Queue
+	// capabilityGate is the turn's gate memory across final-answer retries.
+	capabilityGate capabilityGateState
 
 	// subagentDepth tracks the current agent's nesting depth. maxSubagentDepth
 	// caps delegation; when reached, recursive agent/skill tools are excluded.
-	subagentDepth    int
-	maxSubagentDepth int
 
-	// Context management: when a turn's prompt nears contextWindow, the older
-	// middle of the session is summarized away, keeping a token-bounded recent
-	// tail verbatim (recentKeep is the message floor) and archiving the originals
-	// under archiveDir. compactStuck latches when compaction can't get the prompt
-	// under the window (consecutiveCompacts crosses the limit), so auto-compaction
-	// pauses instead of looping. softCompactNoticed gates the one-shot soft-ratio
-	// notice so it fires once per approach, not every turn.
-	contextWindow       int
-	softCompactRatio    float64
-	toolResultSnipRatio float64
-	compactRatio        float64
-	compactForceRatio   float64
-	softCompactNoticed  bool
-	recentKeep          int
-	archiveDir          string
-	keepPolicy          KeepPolicy
-	compactStuck        bool
-	consecutiveCompacts int
-	sessionPath         string // bound transcript path for projection sidecars
-	workspaceID         string // stable prompt-cache lineage component
-	cacheState          string // warm/cold/unknown; never provider-visible
-	compactionState     CompactionState
-	// compactionMu guards projection snapshots/install and the in-memory sidecar
-	// generation. Network summarization never runs while this lock is held.
-	compactionMu sync.Mutex
-	// compactionRunMu singleflights the expensive summary transaction without
-	// holding the session lock during network I/O.
-	compactionRunMu sync.Mutex
-	// lastCompactionTurn prevents the post-turn observer and pre-send preflight
-	// from paying for two summaries during one active tool loop.
-	lastCompactionTurn     atomic.Int64
+	// Context management keeps the canonical transcript immutable and installs
+	// at most one provider-visible checkpoint each time compactRatio is crossed.
+	keepPolicy             KeepPolicy
 	strictAlternatingRoles bool // coalesce adjacent user turns on provider request copies
-	contextEditingState
 	// activeTurnCreatedAt identifies the real/synthetic user message that began
 	// the currently running turn. Compaction may rewrite older history while a
 	// tool loop is active, but it must keep this message and everything after it
 	// verbatim so cancellation/crash recovery can retain completed tool pairs.
 	activeTurnCreatedAt atomic.Int64
-
-	// stormSig / stormCount track a run of turns that keep failing or getting
-	// blocked the same way so the loop can break a death-spiral. The signature is
-	// each call's (tool, error/blocker) in order, NOT (tool, args): a stuck model
-	// reliably reworks the arguments cosmetically (a re-worded essay, a reordered
-	// object, a different shell command) while the host returns the same refusal or
-	// failure every time — keying on args misses the loop entirely. Because errors
-	// that embed their subject (e.g. "file not found: /x") differ per target,
-	// genuine varied probing does not collapse to one signature. Reset whenever a
-	// turn does anything else (a different failure/block shape, or any success).
-	// See applyStormBreaker.
-	stormSig   string
-	stormCount int
-
-	// progress escalates adaptively on consecutive zero-evidence-gain rounds
-	// (see progress_guard.go); reset with the evidence ledger each turn.
-	progress progressGuard
-
-	// outcome shadows progress with an outcome-decomposed scorer whose samples
-	// only feed trajectory recording; it never influences guard behavior.
-	outcome *evidence.OutcomeTracker
-
-	// ebm is the Evidence-Before-More-Mutation nudge's once-per-turn state.
-	ebm ebmState
-
-	// governor is the reasoning governor's per-turn engagement state.
-	governor governorState
-
-	// forkRestore, when armed, swaps the frozen fork-bundle conversation in
-	// right after beginRunTurn — the counterfactual-continuation seam.
-	forkRestore func(*runLoopState)
-
-	// lastReasoning is the previous executor round's reasoning-token spend,
-	// read by the governor trigger (live policy and fork capture alike).
-	lastReasoning int
-
-	// repeatFailureCounts tracks semantically identical write-like calls that
-	// keep failing with the same failure class. Unlike stormSig, successful
-	// reads do not blindly clear this state: re-reading a file and then
-	// resending the same stale anchor is still zero progress. Stale-anchor
-	// records also survive target mutations until Preview proves the anchor is
-	// applicable again. Ordinary turns reset the map at Run start; Goal
-	// continuations retain it while their stable delivery scope is unchanged.
-	repeatFailureCounts map[string]repeatFailureRecord
-	repeatFailureScope  string
 }
 
 type repeatFailureRecord struct {
@@ -651,7 +433,7 @@ func (a *Agent) SetTools(tools *tool.Registry) {
 	if a == nil {
 		return
 	}
-	a.tools = tools
+	a.svc.tools = tools
 }
 
 // SetReasoningLanguage updates the visible reasoning language preference for
@@ -679,7 +461,7 @@ func (a *Agent) SetGate(g Gate) {
 	if nilutil.IsNil(g) {
 		g = nil
 	}
-	a.gate = g
+	a.svc.gate = g
 }
 
 // SetExtensions installs the extension dispatcher after construction. Boot
@@ -690,7 +472,7 @@ func (a *Agent) SetExtensions(d *dispatch.Dispatcher) {
 	if a == nil {
 		return
 	}
-	a.extensions = d
+	a.svc.extensions = d
 }
 
 // SetRecoveryGate installs Auto Guard. Safe to call before the run loop starts;
@@ -702,7 +484,7 @@ func (a *Agent) SetRecoveryGate(g RecoveryGate) {
 	if nilutil.IsNil(g) {
 		g = nil
 	}
-	a.recoveryGate = g
+	a.svc.recoveryGate = g
 }
 
 // SetRecoveryIdentity sets the agent/task labels used on recovery cards.
@@ -710,8 +492,8 @@ func (a *Agent) SetRecoveryIdentity(agentID, taskID string) {
 	if a == nil {
 		return
 	}
-	a.recoveryAgentID = strings.TrimSpace(agentID)
-	a.recoveryTaskID = strings.TrimSpace(taskID)
+	a.recovery.agentID = strings.TrimSpace(agentID)
+	a.recovery.taskID = strings.TrimSpace(taskID)
 }
 
 // RecoveryGate returns the attached Auto Guard (may be nil).
@@ -719,7 +501,7 @@ func (a *Agent) RecoveryGate() RecoveryGate {
 	if a == nil {
 		return nil
 	}
-	return a.recoveryGate
+	return a.svc.recoveryGate
 }
 
 // SetPlanModeReadOnlyTrustGate retains the legacy confirmation bridge for old
@@ -728,7 +510,7 @@ func (a *Agent) SetPlanModeReadOnlyTrustGate(g PlanModeReadOnlyTrustGate) {
 	if nilutil.IsNil(g) {
 		g = nil
 	}
-	a.planModeReadOnlyTrust = g
+	a.svc.planTrust = g
 }
 
 // SetSandboxEscapeApprover installs the optional one-shot approval path used by
@@ -737,7 +519,7 @@ func (a *Agent) SetSandboxEscapeApprover(g sandbox.EscapeApprover) {
 	if nilutil.IsNil(g) {
 		g = nil
 	}
-	a.sandboxEscapeApprover = g
+	a.svc.sandboxEscape = g
 }
 
 // SetConfigWriteApprover installs the optional per-write approval path used by
@@ -747,7 +529,7 @@ func (a *Agent) SetConfigWriteApprover(g tool.ConfigWriteApprover) {
 	if nilutil.IsNil(g) {
 		g = nil
 	}
-	a.configWriteApprover = g
+	a.svc.configWrite = g
 }
 
 func (a *Agent) withTurnPreferences(input string) string {
@@ -769,34 +551,33 @@ func (a *Agent) withTurnPreferences(input string) string {
 		}
 	}
 	input = WithReasoningLanguage(input, lang)
-	if a.deliveryProfile && !strings.Contains(input, "<delivery-runtime>") {
-		input = strings.TrimSpace(input) + "\n\n" + DeliveryRuntimeMarker
-	}
+	// Role settings no longer inject a stable delivery-runtime system-like
+	// marker. Per-turn <execution-policy> carries the frozen role setting.
 	return input
 }
 
 // SetAsker installs the asker the `ask` tool uses to question the user.
 // Interactive frontends wire one in; headless runs leave it nil.
-func (a *Agent) SetAsker(as Asker) { a.asker = as }
+func (a *Agent) SetAsker(as Asker) { a.svc.asker = as }
 
 // SetMemoryQueue installs the sink the remember/forget tools use to apply a
 // memory change in the current session. The controller wires itself in.
-func (a *Agent) SetMemoryQueue(q memory.Queue) { a.memQueue = q }
+func (a *Agent) SetMemoryQueue(q memory.Queue) { a.svc.memQueue = q }
 
 // SetPreEditHook installs the pre-edit snapshot hook (see onPreEdit). The
 // controller wires it to its per-session checkpoint store; nil disables capture.
 // Prefer SetMutationObserver for v2 capture (before+after fingerprints).
-func (a *Agent) SetPreEditHook(fn func(diff.Change)) { a.onPreEdit = fn }
+func (a *Agent) SetPreEditHook(fn func(diff.Change)) { a.svc.preEdit = fn }
 
 // SetMutationObserver installs the unified mutation observer. When set, it
 // supersedes onPreEdit for capture and also records after-mutation fingerprints.
 // When a task tool is already registered it inherits the observer for sub-agents.
 func (a *Agent) SetMutationObserver(obs *checkpoint.MutationObserver) {
-	a.mutationObserver = obs
-	if a.tools == nil || obs == nil {
+	a.svc.mutationObserver = obs
+	if a.svc.tools == nil || obs == nil {
 		return
 	}
-	if t, ok := a.tools.Get("task"); ok {
+	if t, ok := a.svc.tools.Get("task"); ok {
 		if task, ok := t.(*TaskTool); ok {
 			task.WithMutationObserver(obs)
 		}
@@ -808,7 +589,7 @@ func (a *Agent) MutationObserver() *checkpoint.MutationObserver {
 	if a == nil {
 		return nil
 	}
-	return a.mutationObserver
+	return a.svc.mutationObserver
 }
 
 // Session returns the agent's current conversation, useful for persistence
@@ -817,9 +598,9 @@ func (a *Agent) MutationObserver() *checkpoint.MutationObserver {
 // /new handlers) can't race the swap. The run loop touches a.session directly and
 // only swaps it via SetSession while idle, so its reads need no lock.
 func (a *Agent) Session() *Session {
-	a.sessMu.Lock()
-	defer a.sessMu.Unlock()
-	return a.session
+	a.sess.mu.Lock()
+	defer a.sess.mu.Unlock()
+	return a.sess.conversation
 }
 
 // SetSession replaces the agent's conversation wholesale. Used by
@@ -827,24 +608,11 @@ func (a *Agent) Session() *Session {
 // so the model picks up exactly where it left off. Callers serialise it against a
 // running turn (it only fires while idle); sessMu guards the pointer swap itself.
 func (a *Agent) SetSession(s *Session) {
-	a.sessMu.Lock()
-	a.session = s
-	a.sessMu.Unlock()
-	a.sessCacheHit.Store(0)
-	a.sessCacheMiss.Store(0)
-	a.resetOutputBudgetState()
-	a.warnedMissingToolCallReasoning = false
-	a.missingReasoningWarnStateChecked = false
-	a.missingReasoningHealthyStreak = 0
-	a.repeatFailureCounts = nil
-	a.repeatFailureScope = ""
-	a.compactionMu.Lock()
-	a.compactionState = CompactionState{} // lineage change; disk reloaded on Resume
-	a.cacheState = CacheStateUnknown
-	a.compactionMu.Unlock()
-	a.compactStuck = false
-	a.consecutiveCompacts = 0
-	a.lastCompactionTurn.Store(0)
+	a.sess.reset(s)
+	// The replaced conversation's task is over, but the ledger and the bill
+	// answer to beginRunTurn's scope check rather than to this seam.
+	a.task.repeatFailures = nil
+	a.task.repeatScope = ""
 	if s != nil {
 		a.rebuildTodoState(s.Snapshot())
 	}
@@ -854,12 +622,12 @@ func (a *Agent) SetSession(s *Session) {
 // reported (nil if no turn has run yet). The TUI uses it to show a context
 // gauge alongside the prompt; ContextManager.Prepare owns cache-breaking
 // maintenance decisions.
-func (a *Agent) LastUsage() *provider.Usage { return a.lastUsage.Load() }
+func (a *Agent) LastUsage() *provider.Usage { return a.sess.output.lastUsage.Load() }
 
 // SessionCache returns the cumulative cache hit/miss prompt tokens across every
 // API call this session — the basis for the status line's aggregate hit-rate.
 func (a *Agent) SessionCache() (hit, miss int) {
-	return int(a.sessCacheHit.Load()), int(a.sessCacheMiss.Load())
+	return int(a.sess.cacheHit.Load()), int(a.sess.cacheMiss.Load())
 }
 
 // ContextWindow returns the configured context-window size in tokens. 0
@@ -924,6 +692,14 @@ func trimLeadingSteerWrapper(content string) (string, bool) {
 	return content, false
 }
 
+// steerEntry is one mid-turn guidance admission.
+type steerEntry struct {
+	itemID string
+	load   func() (string, error)
+	// text is a fallback when load is nil (legacy Steer(string) path).
+	text string
+}
+
 // Steer queues a message for mid-turn injection. It reports whether an active
 // turn accepted the text; on false nothing was queued and the caller must
 // deliver it another way (typically as a new turn). Without the active check,
@@ -931,12 +707,18 @@ func trimLeadingSteerWrapper(content string) (string, bool) {
 // controller observing running=false would sit in the queue unconsumed and
 // unpersisted — invisible to both the model and history.
 func (a *Agent) Steer(text string) bool {
+	return a.SteerItem("", func() (string, error) { return text, nil })
+}
+
+// SteerItem queues durable-inbox guidance identified by itemID. load is called
+// only when the entry is consumed so the agent does not retain every body.
+func (a *Agent) SteerItem(itemID string, load func() (string, error)) bool {
 	a.steerMu.Lock()
 	defer a.steerMu.Unlock()
 	if !a.steerRunActive {
 		return false
 	}
-	a.steerQueue = append(a.steerQueue, text)
+	a.steerQueue = append(a.steerQueue, steerEntry{itemID: itemID, load: load})
 	a.steerConsumed = false
 	return true
 }
@@ -948,16 +730,36 @@ func (a *Agent) SteerConsumed() bool {
 	return a.steerConsumed
 }
 
-func (a *Agent) consumeSteer() (string, bool) {
+// SetSink replaces the agent's event sink. Controllers use this to wrap the
+// sink after construction (e.g. durable inbox observation) without rebuilding
+// the agent.
+func (a *Agent) SetSink(sink event.Sink) {
+	if a == nil {
+		return
+	}
+	if nilutil.IsNil(sink) {
+		sink = event.Discard
+	}
+	a.svc.sink = sink
+}
+
+func (a *Agent) consumeSteer() (text, itemID string, ok bool) {
 	a.steerMu.Lock()
 	defer a.steerMu.Unlock()
 	if len(a.steerQueue) == 0 {
-		return "", false
+		return "", "", false
 	}
-	t := a.steerQueue[0]
+	e := a.steerQueue[0]
 	a.steerQueue = a.steerQueue[1:]
 	a.steerConsumed = len(a.steerQueue) == 0
-	return t, true
+	if e.load != nil {
+		t, err := e.load()
+		if err != nil {
+			return "", e.itemID, false
+		}
+		return t, e.itemID, true
+	}
+	return e.text, e.itemID, true
 }
 
 // closeSteerIntakeIfIdle atomically closes the normal-completion race between
@@ -988,8 +790,14 @@ func (a *Agent) flushSteerQueue() {
 	}
 	a.steerRunActive = false
 	a.steerMu.Unlock()
-	for _, text := range pending {
-		a.RecordUnappliedSteer(text)
+	for _, e := range pending {
+		text := e.text
+		if e.load != nil {
+			if t, err := e.load(); err == nil {
+				text = t
+			}
+		}
+		a.RecordUnappliedSteer(text, e.itemID)
 	}
 }
 
@@ -1002,23 +810,29 @@ func UnappliedSteerNotice(text string) string {
 // RecordUnappliedSteer stores guidance that could not affect its intended
 // in-flight turn. The orphan-tool sentinel makes older readers drop the record
 // during wire normalization, while current readers use LocalOnly to exclude it
-// before every provider request.
-func (a *Agent) RecordUnappliedSteer(text string) {
-	if a == nil || a.session == nil {
+// before every provider request. itemID correlates the notice with the durable
+// session inbox entry when one exists.
+func (a *Agent) RecordUnappliedSteer(text string, itemID ...string) {
+	if a == nil || a.sess.conversation == nil {
 		return
 	}
-	a.session.Add(provider.Message{
+	id := ""
+	if len(itemID) > 0 {
+		id = itemID[0]
+	}
+	a.sess.conversation.Add(provider.Message{
 		Role:       provider.RoleTool,
 		Content:    a.withTurnPreferences(midTurnSteerMessage(text)),
 		ToolCallID: provider.LocalOnlyToolID,
 		Name:       provider.LocalOnlyToolName,
 		LocalOnly:  true,
 	})
-	a.sink.Emit(event.Event{
-		Kind:  event.Notice,
-		Level: event.LevelWarn,
-		Code:  event.NoticeCodeUnappliedSteer,
-		Text:  UnappliedSteerNotice(text),
+	a.svc.sink.Emit(event.Event{
+		Kind:   event.Notice,
+		Level:  event.LevelWarn,
+		Code:   event.NoticeCodeUnappliedSteer,
+		Text:   UnappliedSteerNotice(text),
+		ItemID: id,
 	})
 }
 
@@ -1053,8 +867,10 @@ type Options struct {
 	// protocols to omit the budget (Anthropic still requires max_tokens).
 	MaxOutputTokens int
 	Temperature     float64
-	Pricing         *provider.Pricing // optional, for per-turn cost display
-	UsageSource     string            // optional billable usage source; default executor
+	// TaskBudget bounds a task's spend; zero uses DefaultTaskBudget.
+	TaskBudget  TaskBudget
+	Pricing     *provider.Pricing // optional, for per-turn cost display
+	UsageSource string            // optional billable usage source; default executor
 	// ModelRef names the canonical "provider/model" ref backing this agent's
 	// provider instance. It is attached to emitted Usage events so downstream
 	// usage accounting can attribute tokens to the exact model.
@@ -1086,10 +902,12 @@ type Options struct {
 
 	// Context management. ContextWindow <= 0 disables compaction. Ratios and
 	// RecentKeep fall back to defaults when unset.
-	ContextWindow          int
+	ContextWindow int
+	CompactRatio  float64
+	// Deprecated compatibility inputs. New agents ignore these fields; automatic
+	// maintenance is controlled only by CompactRatio.
 	SoftCompactRatio       float64
 	ToolResultSnipRatio    float64
-	CompactRatio           float64
 	CompactForceRatio      float64
 	RecentKeep             int
 	ArchiveDir             string
@@ -1097,7 +915,7 @@ type Options struct {
 	SessionPath            string // projection sidecar path; empty = memory only
 	WorkspaceID            string // prompt-cache lineage component
 	StrictAlternatingRoles bool   // merge adjacent user turns for strict providers at request time
-	ContextEditing         string // local (default) or native (explicit opt-in)
+	ContextEditing         string // deprecated; native provider editing was removed
 
 	// Hooks fires PreToolUse / PostToolUse shell hooks around tool calls. nil
 	// disables hook firing.
@@ -1135,7 +953,15 @@ type Options struct {
 	// DeliveryProfile enforces acceptance criteria before mutations and requires
 	// post-change review, verification, and evidence-backed sign-off before a
 	// final answer. It changes host control flow, not tool schemas.
+	// Deprecated: prefer AgentPreset + turn TaskPolicy. Still honored when
+	// AgentPreset is empty for one compatibility version of direct constructors.
 	DeliveryProfile bool
+
+	// AgentPreset is the session role setting (light|balanced|delivery). Empty
+	// falls back to balanced unless DeliveryProfile is true (then delivery).
+	// Switching the preset mid-session does not rebuild the agent; the value is
+	// frozen at turn admission into TaskPolicy.
+	AgentPreset string
 
 	// Ablation switches subsystems off for a benchmark arm. The zero value runs
 	// everything, so ordinary callers leave it unset.
@@ -1203,20 +1029,8 @@ type Options struct {
 // provider errors (compaction keeps the context bounded). A nil sink is replaced
 // with event.Discard so the agent can always emit unconditionally.
 func New(prov provider.Provider, tools *tool.Registry, session *Session, opts Options, sink event.Sink) *Agent {
-	if opts.SoftCompactRatio <= 0 {
-		opts.SoftCompactRatio = defaultSoftCompactRatio
-	}
-	if opts.ToolResultSnipRatio <= 0 {
-		opts.ToolResultSnipRatio = defaultToolResultSnipRatio
-	}
 	if opts.CompactRatio <= 0 {
 		opts.CompactRatio = defaultCompactRatio
-	}
-	if opts.ToolResultSnipRatio >= opts.CompactRatio {
-		opts.ToolResultSnipRatio = opts.CompactRatio
-	}
-	if opts.CompactForceRatio <= 0 {
-		opts.CompactForceRatio = defaultCompactForceRatio
 	}
 	if opts.RecentKeep <= 0 {
 		opts.RecentKeep = minRecentKeep
@@ -1260,69 +1074,108 @@ func New(prov provider.Provider, tools *tool.Registry, session *Session, opts Op
 		reasoningByteLimit = defaultReasoningByteLimit
 	}
 	a := &Agent{
-		prov:                      prov,
-		tools:                     tools,
-		session:                   session,
-		maxSteps:                  opts.MaxSteps,
-		maxStepsKey:               maxStepsKey,
-		reasoningByteLimit:        reasoningByteLimit,
-		maxOutputTokens:           opts.MaxOutputTokens,
-		temperature:               opts.Temperature,
-		pricing:                   opts.Pricing,
-		usageSource:               usageSourceOrDefault(opts.UsageSource, event.UsageSourceExecutor),
-		modelRef:                  strings.TrimSpace(opts.ModelRef),
-		sink:                      sink,
-		requireVisibleFinal:       opts.RequireVisibleFinal,
-		gate:                      gate,
-		extensions:                opts.Extensions,
-		recoveryGate:              opts.RecoveryGate,
-		recoveryAgentID:           strings.TrimSpace(opts.RecoveryAgentID),
-		recoveryTaskID:            strings.TrimSpace(opts.RecoveryTaskID),
-		readOnlyExecution:         opts.ReadOnlyExecution,
-		plannerMCPExecution:       opts.PlannerMCPExecution,
-		planModeReadOnlyTrust:     planModeReadOnlyTrust,
-		sandboxEscapeApprover:     sandboxEscapeApprover,
-		configWriteApprover:       configWriteApprover,
-		hooks:                     hooks,
-		jobs:                      opts.Jobs,
-		memQueue:                  opts.MemoryQueue,
-		writeScheduler:            opts.WriteScheduler,
-		writeWorkspaceRoot:        strings.TrimSpace(opts.WriteWorkspaceRoot),
-		workspaceLease:            opts.WorkspaceLease,
-		missingReasoningWarnState: missingReasoningWarnStateFor(opts.MissingReasoningWarnStateDir),
-		evidence:                  evidence.NewLedger(),
-		projectChecks:             append([]instruction.VerifyCheck(nil), opts.ProjectChecks...),
-		deliveryProfile:           opts.DeliveryProfile,
-		ablation:                  opts.Ablation,
-		classifierTaskText:        opts.ClassifierTaskText,
-		capabilityLedger:          opts.CapabilityLedger,
-		capabilityAudit:           opts.CapabilityAudit,
-		contextWindow:             opts.ContextWindow,
-		softCompactRatio:          opts.SoftCompactRatio,
-		toolResultSnipRatio:       opts.ToolResultSnipRatio,
-		compactRatio:              opts.CompactRatio,
-		compactForceRatio:         opts.CompactForceRatio,
-		recentKeep:                opts.RecentKeep,
-		archiveDir:                opts.ArchiveDir,
-		keepPolicy:                opts.KeepPolicy,
-		sessionPath:               strings.TrimSpace(opts.SessionPath),
-		workspaceID:               strings.TrimSpace(opts.WorkspaceID),
-		cacheState:                CacheStateUnknown,
-		strictAlternatingRoles:    opts.StrictAlternatingRoles,
-		contextEditingState:       newContextEditingState(opts.ContextEditing, prov),
-		subagentDepth:             subagentDepth,
-		maxSubagentDepth:          maxSubagentDepth,
-		mutationObserver:          opts.MutationObserver,
+		svc: newAgentServices(prov, tools, sink, gate, planModeReadOnlyTrust,
+			sandboxEscapeApprover, configWriteApprover, hooks, opts),
+		agentConfig: agentConfig{
+			maxSteps:           opts.MaxSteps,
+			maxStepsKey:        maxStepsKey,
+			reasoningByteLimit: reasoningByteLimit,
+			maxOutputTokens:    opts.MaxOutputTokens,
+			temperature:        opts.Temperature,
+			usageSource:        usageSourceOrDefault(opts.UsageSource, event.UsageSourceExecutor),
+			modelRef:           strings.TrimSpace(opts.ModelRef),
+			workspaceID:        strings.TrimSpace(opts.WorkspaceID),
+			classifierTaskText: opts.ClassifierTaskText,
+			writeWorkspaceRoot: strings.TrimSpace(opts.WriteWorkspaceRoot),
+			subagentDepth:      subagentDepth,
+			maxSubagentDepth:   maxSubagentDepth,
+			contextWindow:      opts.ContextWindow,
+			compactRatio:       opts.CompactRatio,
+			recentKeep:         opts.RecentKeep,
+			archiveDir:         opts.ArchiveDir,
+		},
+		sess: sessionRuntime{
+			conversation: session,
+			path:         strings.TrimSpace(opts.SessionPath),
+			cacheState:   CacheStateUnknown,
+		},
+		task: taskRuntime{
+			ledger: evidence.NewLedger(),
+			budget: runBudget{limit: normalizeTaskBudget(opts.TaskBudget)},
+		},
+		requireVisibleFinal: opts.RequireVisibleFinal,
+		recovery: recoveryIdentity{
+			agentID: strings.TrimSpace(opts.RecoveryAgentID),
+			taskID:  strings.TrimSpace(opts.RecoveryTaskID),
+		},
+		readOnlyExecution:      opts.ReadOnlyExecution,
+		plannerMCPExecution:    opts.PlannerMCPExecution,
+		projectChecks:          append([]instruction.VerifyCheck(nil), opts.ProjectChecks...),
+		deliveryProfile:        opts.DeliveryProfile || agentpreset.Normalize(opts.AgentPreset) == agentpreset.Delivery,
+		ablation:               opts.Ablation,
+		capabilityLedger:       opts.CapabilityLedger,
+		capabilityAudit:        opts.CapabilityAudit,
+		keepPolicy:             opts.KeepPolicy,
+		strictAlternatingRoles: opts.StrictAlternatingRoles,
 	}
-	a.outputBudget = outputBudgetOf(prov)
-	if a.sessionPath != "" {
-		a.LoadProjectionSidecar(a.sessionPath)
+	a.sess.output.outputBudget = outputBudgetOf(prov)
+	if a.sess.path != "" {
+		a.LoadProjectionSidecar(a.sess.path)
 	}
+	preset := strings.TrimSpace(opts.AgentPreset)
+	if preset == "" && opts.DeliveryProfile {
+		preset = string(agentpreset.Delivery)
+	}
+	a.SetAgentPreset(preset)
 	a.SetResponseLanguage(opts.ResponseLanguage)
 	a.SetReasoningLanguage(opts.ReasoningLanguage)
 	a.maybeArmForkFromEnv()
 	a.maybeWrapForkCaptureProvider()
 	return a
+}
+
+// SetAgentPreset updates the role setting used by subsequent turns. It does not
+// rebuild providers, tools, or history. The in-flight turn keeps its frozen
+// TaskPolicy.
+func (a *Agent) SetAgentPreset(preset string) {
+	if a == nil {
+		return
+	}
+	p := agentpreset.Normalize(preset)
+	a.agentPreset.Store(string(p))
+	// Keep baseline deliveryProfile aligned with Delivery role setting so
+	// legacy gates that still read the bool stay coherent until fully migrated.
+	switch p {
+	case agentpreset.Delivery:
+		a.deliveryProfile = true
+	case agentpreset.Light, agentpreset.Balanced:
+		// Light may still elevate per-turn; baseline stays non-delivery.
+		a.deliveryProfile = false
+	}
+}
+
+// AgentPreset returns the current session role setting (never empty).
+func (a *Agent) AgentPreset() string {
+	if a == nil {
+		return string(agentpreset.Balanced)
+	}
+	if v := a.agentPreset.Load(); v != nil {
+		if s, ok := v.(string); ok && s != "" {
+			return string(agentpreset.Normalize(s))
+		}
+	}
+	if a.deliveryProfile {
+		return string(agentpreset.Delivery)
+	}
+	return string(agentpreset.Balanced)
+}
+
+// TurnPolicy returns the frozen TaskPolicy for the active turn, if any.
+func (a *Agent) TurnPolicy() (taskpolicy.TaskPolicy, bool) {
+	if a == nil || !a.turn.policySet {
+		return taskpolicy.TaskPolicy{}, false
+	}
+	return a.turn.policy, true
 }
 
 func usageSourceOrDefault(source, fallback string) string {
@@ -1347,7 +1200,7 @@ func missingReasoningWarnStateFor(dir string) *missingReasoningWarnState {
 // (subagent, read-only, no scheduler, or non-write tool).
 func (a *Agent) reserveParentWrite(runTool tool.Tool, args json.RawMessage, readOnly bool) (release func(), err error) {
 	noop := func() {}
-	if a == nil || a.writeScheduler == nil || a.subagentDepth > 0 || readOnly || runTool == nil {
+	if a == nil || a.svc.writeScheduler == nil || a.subagentDepth > 0 || readOnly || runTool == nil {
 		return noop, nil
 	}
 	name := runTool.Name()
@@ -1358,19 +1211,14 @@ func (a *Agent) reserveParentWrite(runTool tool.Tool, args json.RawMessage, read
 	if err != nil {
 		return noop, err
 	}
-	return a.writeScheduler.ReserveParentWrite(claim)
+	return a.svc.writeScheduler.ReserveParentWrite(claim)
 }
 
 // Run appends the user input and drives the tool loop until the model returns a
-// final answer (no tool calls), the context is cancelled, or the provider errors.
-// With maxSteps <= 0 the loop is unbounded — the natural termination is the model
-// finishing, and the real safety bounds are user cancellation and compaction, not
-// a round count. A positive maxSteps imposes an optional hard guard, surfaced as
-// a resumable notice when hit.
-// Run is the agent lifecycle entry point: lifecycle setup, turn initialization,
-// tool-round loop, and deferred cleanup. Turn policy lives in beginRunTurn /
-// runToolLoop / handleFinalResponse / handleToolRound so the state machine stays
-// readable without changing provider-visible behavior or lock ownership.
+// final answer, the context is cancelled, or the provider errors. maxSteps <= 0
+// leaves the loop unbounded here: bounding it is the host's call, and the
+// adaptive stop is the no-progress ladder rather than a round count. Turn policy
+// lives in beginRunTurn / runToolLoop / handleFinalResponse / handleToolRound.
 func (a *Agent) Run(ctx context.Context, input string) (runErr error) {
 	runMaxSteps := a.maxSteps
 	runMaxStepsKey := a.maxStepsKey
@@ -1382,10 +1230,12 @@ func (a *Agent) Run(ctx context.Context, input string) (runErr error) {
 			runMaxStepsKey = limit.key
 		}
 	}
-	a.recoveryRunSeq.Add(1)
-	if a.deliveryProfile && a.workspaceLease != nil {
-		a.workspaceLease.BeginRun()
-		defer a.workspaceLease.EndRun()
+	a.recovery.runSeq.Add(1)
+	// All role settings participate in the workspace lease for the run; the
+	// exclusive write lock is still acquired lazily on the first real writer.
+	if a.svc.workspaceLease != nil {
+		a.svc.workspaceLease.BeginRun()
+		defer a.svc.workspaceLease.EndRun()
 	}
 	turnStartedAt := time.Now()
 	workDurationMs := func() int64 {
@@ -1407,11 +1257,11 @@ func (a *Agent) Run(ctx context.Context, input string) (runErr error) {
 	// job's evidence can be permanently drained. A failed or cancelled turn
 	// leaves the lease uncommitted so the next turn re-collects it.
 	defer func() {
-		if runErr != nil || a.evidence == nil || a.jobs == nil {
+		if runErr != nil || a.task.ledger == nil || a.svc.jobs == nil {
 			return
 		}
-		for _, lease := range a.evidence.BackgroundLeases() {
-			a.jobs.CommitEvidenceForSession(lease.Session, lease.JobID)
+		for _, lease := range a.task.ledger.BackgroundLeases() {
+			a.svc.jobs.CommitEvidenceForSession(lease.Session, lease.JobID)
 		}
 	}()
 	if _, scoped := DeliveryExecutionScopeFromContext(ctx); scoped {
@@ -1426,130 +1276,14 @@ func (a *Agent) Run(ctx context.Context, input string) (runErr error) {
 	}
 
 	_, state := a.beginRunTurn(ctx, input)
-	if a.forkRestore != nil {
-		a.forkRestore(state)
+	if a.pending.forkRestore != nil {
+		a.pending.forkRestore(state)
 	}
 	state.runMaxSteps = runMaxSteps
 	state.runMaxStepsKey = runMaxStepsKey
 	state.runLimitHostOwned = runLimitHostOwned
 	state.workDurationMs = workDurationMs
 	return a.runToolLoop(ctx, state)
-}
-
-// observeMissingToolCallReasoning classifies a thinking-mode tool-call turn and
-// claims the single silent retry allowed for its active compatibility incident.
-// DeepSeek requires provider-issued thinking content to be replayed, so a
-// missing value is retried once before tools execute. Persistent broken rounds
-// use the existing exact-configuration cooldown; a healthy round resolves the
-// incident after three consecutive healthy turns and re-arms a future isolated
-// regression (#6259, #7059).
-func (a *Agent) observeMissingToolCallReasoning(calls []provider.ToolCall, reasoning string) (missing, shouldRetry bool) {
-	if len(calls) == 0 || !provider.WarnOnMissingToolCallReasoning(a.prov) {
-		return false, false
-	}
-	fingerprint := provider.MissingToolCallReasoningWarningFingerprint(a.prov)
-	observedAt := time.Now()
-	if strings.TrimSpace(reasoning) != "" {
-		if a.missingReasoningWarnState == nil {
-			if a.warnedMissingToolCallReasoning {
-				a.missingReasoningHealthyStreak++
-				if a.missingReasoningHealthyStreak >= missingReasoningHealthyResolveStreak {
-					a.warnedMissingToolCallReasoning = false
-					a.missingReasoningHealthyStreak = 0
-				}
-			}
-			return false, false
-		}
-		shouldResolve := !a.missingReasoningWarnStateChecked || a.warnedMissingToolCallReasoning
-		if shouldResolve {
-			result := missingReasoningResolveResult{Recorded: true, Resolved: true}
-			if pending := a.missingReasoningWarnPendingResolveAt; !pending.IsZero() {
-				result = a.missingReasoningWarnState.resolveAt(fingerprint, pending)
-				if result.Recorded {
-					a.missingReasoningWarnPendingResolveAt = time.Time{}
-				}
-			}
-			if result.Recorded {
-				result = a.missingReasoningWarnState.resolveAt(fingerprint, observedAt)
-			}
-			if !result.Recorded {
-				if observedAt.After(a.missingReasoningWarnPendingResolveAt) {
-					a.missingReasoningWarnPendingResolveAt = observedAt
-				}
-				a.warnedMissingToolCallReasoning = true
-				a.missingReasoningWarnStateChecked = false
-			} else if result.Resolved {
-				a.warnedMissingToolCallReasoning = false
-				a.missingReasoningWarnStateChecked = true
-			} else {
-				a.warnedMissingToolCallReasoning = true
-				a.missingReasoningWarnStateChecked = false
-			}
-		}
-		return false, false
-	}
-	a.missingReasoningHealthyStreak = 0
-	if s := a.missingReasoningWarnState; s != nil {
-		stateReady := true
-		alreadyActive := a.warnedMissingToolCallReasoning
-		if pending := a.missingReasoningWarnPendingResolveAt; !pending.IsZero() {
-			result := s.resolveAt(fingerprint, pending)
-			stateReady = result.Recorded
-			if result.Recorded {
-				a.missingReasoningWarnPendingResolveAt = time.Time{}
-				if result.Resolved {
-					alreadyActive = false
-					a.warnedMissingToolCallReasoning = false
-				}
-			}
-		}
-		claimed := stateReady && s.claimAt(fingerprint, observedAt)
-		if !claimed || alreadyActive {
-			// This exact configuration already attempted recovery for the active
-			// incident, so keep the empty-key fallback without doubling requests.
-			a.warnedMissingToolCallReasoning = true
-			a.missingReasoningWarnStateChecked = true
-			return true, false
-		}
-		if !stateReady {
-			a.missingReasoningWarnStateChecked = false
-		}
-	} else if a.warnedMissingToolCallReasoning {
-		return true, false
-	}
-	a.warnedMissingToolCallReasoning = true
-	if a.missingReasoningWarnPendingResolveAt.IsZero() {
-		a.missingReasoningWarnStateChecked = true
-	}
-	return true, true
-}
-
-// maxStepsPause is the deliberate stop when a positive tool-call budget runs
-// out: the session already holds the completed work and the user is asked to
-// continue. It is a control-flow signal, not a provider failure. Coordinator
-// treats planner research budgets specially: ordinary plan-and-execute work
-// falls back to the executor, while explicit execution boundaries fail closed.
-type maxStepsPause struct {
-	steps int
-	key   string
-}
-
-func (e *maxStepsPause) Error() string {
-	return fmt.Sprintf("paused after %d tool-call rounds (%s) — the work so far is saved; send another message to continue, or set %s higher or to 0 for no limit", e.steps, e.key, e.key)
-}
-
-type todoStallPause struct {
-	rounds int
-}
-
-func (e *todoStallPause) Error() string {
-	return fmt.Sprintf("paused after %d tool-call rounds without advancing the current todo — the work so far is saved; inspect the blocker or send another message to continue", e.rounds)
-}
-
-func isToolLoopPause(err error) bool {
-	var maxPause *maxStepsPause
-	var stallPause *todoStallPause
-	return errors.As(err, &maxPause) || errors.As(err, &stallPause)
 }
 
 // ReadinessResult is the host-consumable outcome of the Delivery final-answer
@@ -1584,68 +1318,6 @@ func (a *Agent) ReadinessResult() ReadinessResult {
 	}
 }
 
-// HostProgressSignature returns a compact signature of host-observable progress
-// across the current delivery scope: successful writes, commands, todo writes,
-// signoffs, and reviews. Identical signatures across consecutive goal turns
-// mean no host-verifiable progress was made — reads, reworded answers, and
-// repeated continue reasons never reset the stall counter.
-func (a *Agent) HostProgressSignature() string {
-	if a == nil || a.evidence == nil {
-		return ""
-	}
-	s := a.evidence.ReceiptProgressSummary()
-	return fmt.Sprintf("w=%d;c=%d;t=%d;s=%d;r=%d", s.Writes, s.Commands, s.Todos, s.Signoffs, s.Reviews)
-}
-
-type finalReadinessCheck struct {
-	applies                   bool
-	reason                    string
-	missingProjectChecks      int
-	incompleteTodos           int
-	missingAcceptanceCriteria int
-	missingVerification       int
-	missingReview             int
-	missingSignoff            int
-	missingActionEvidence     int
-	missingMutation           int
-	missingCapabilities       int
-}
-
-func (c finalReadinessCheck) progressSignature() string {
-	return fmt.Sprintf("%d/%d/%d/%d/%d/%d/%d/%d/%d/%d\x00%s",
-		c.missingProjectChecks,
-		c.incompleteTodos,
-		c.missingAcceptanceCriteria,
-		c.missingVerification,
-		c.missingReview,
-		c.missingSignoff,
-		c.missingActionEvidence,
-		c.missingMutation,
-		c.missingCapabilities,
-		boolInt(c.applies),
-		c.reason,
-	)
-}
-
-func (c finalReadinessCheck) missingIDs() []string {
-	missing := make([]string, 0, 9)
-	add := func(id string, count int) {
-		if count > 0 {
-			missing = append(missing, id)
-		}
-	}
-	add("project_check", c.missingProjectChecks)
-	add("todo", c.incompleteTodos)
-	add("criteria", c.missingAcceptanceCriteria)
-	add("verification", c.missingVerification)
-	add("review", c.missingReview)
-	add("signoff", c.missingSignoff)
-	add("action", c.missingActionEvidence)
-	add("mutation", c.missingMutation)
-	add("capability", c.missingCapabilities)
-	return missing
-}
-
 func boolInt(v bool) int {
 	if v {
 		return 1
@@ -1653,171 +1325,10 @@ func boolInt(v bool) int {
 	return 0
 }
 
-func (c finalReadinessCheck) audit(result evidence.ReadinessAuditResult, recovered bool) evidence.ReadinessAudit {
-	return evidence.ReadinessAudit{
-		Result:                    result,
-		Recovered:                 recovered,
-		MissingProjectChecks:      c.missingProjectChecks,
-		IncompleteTodos:           c.incompleteTodos,
-		CommandMismatchMissing:    c.missingProjectChecks,
-		MissingAcceptanceCriteria: c.missingAcceptanceCriteria,
-		MissingVerification:       c.missingVerification,
-		MissingReview:             c.missingReview,
-		MissingSignoff:            c.missingSignoff,
-		MissingActionEvidence:     c.missingActionEvidence,
-		MissingMutation:           c.missingMutation,
-		MissingCapabilities:       c.missingCapabilities,
-	}
-}
-
-func (a *Agent) finalReadinessCheckFor() finalReadinessCheck {
-	if a.evidence == nil || a.ablation.Off(ablation.Evidence) {
-		return finalReadinessCheck{}
-	}
-	var missing []string
-	out := finalReadinessCheck{}
-	// Planning returns a proposal to the controller, which owns the approval gate
-	// and starts a fresh execution turn after Plan is disabled. Delivery completion
-	// requirements, including required capabilities, wait for that execution turn:
-	// forcing them here could make a writer requirement contradict the plan-first
-	// workflow. This is a workflow boundary only; model-initiated tool calls above
-	// still use the normal Permissions/Sandbox path.
-	if a.planMode.Load() {
-		return out
-	}
-	{
-		incomplete, hasTodos := a.evidence.IncompleteLatestTodos()
-		if !hasTodos && a.evidence.HasAnySuccessfulReceipt() {
-			incomplete, hasTodos = a.incompleteCanonicalTodos()
-		}
-		if hasTodos && len(incomplete) > 0 && a.evidence.HasSuccessfulTodoProgressReceipt() {
-			out.applies = true
-			out.incompleteTodos = len(incomplete)
-			missing = append(missing, finalReadinessIncompleteTodos(incomplete))
-		}
-	}
-	writer, hasWriter := a.evidence.LatestSuccessfulWriterIndex()
-	deliveryMutation := false
-	deliveryVerificationOnly := false
-	checkpoint := a.deliveryCheckpoint
-	checkpointApplies := a.deliveryScopeActive && checkpoint.ScopeID == a.deliveryScopeID
-	if a.deliveryProfile {
-		if mutation, ok := a.evidence.LatestSuccessfulMutationIndex(); ok {
-			writer, hasWriter = mutation, true
-			deliveryMutation = true
-		} else if checkpointApplies && checkpoint.PendingMutation {
-			// The mutation happened before a controller rebuild/restart. Treat it as
-			// the baseline so this run can satisfy verification/review/sign-off
-			// without manufacturing another write.
-			writer, hasWriter = -1, true
-			deliveryMutation = true
-		} else if checkpointApplies && checkpoint.MutationObserved {
-			deliveryMutation = true
-		}
-		workObserved := a.evidence.HasSuccessfulWorkReceipt() || (checkpointApplies && checkpoint.WorkObserved)
-		if a.deliveryTaskExpected && !a.deliveryPersistentExpected && !workObserved {
-			out.missingActionEvidence++
-			missing = append(missing, "perform host-observable work for this technical task before answering")
-		}
-		if a.deliveryPersistentExpected && !a.evidence.HasSuccessfulToolReceipt("remember") {
-			out.missingMutation++
-			missing = append(missing, "save the requested durable memory with the remember tool before answering")
-		}
-		if a.deliveryMutationExpected && !deliveryMutation {
-			out.missingMutation++
-			missing = append(missing, "the request requires a state change, but no successful mutation was observed")
-		}
-		if !hasWriter && a.evidence.HasSuccessfulVerificationCommand() {
-			writer, hasWriter = -1, true
-			deliveryVerificationOnly = true
-		}
-		// Required/preferred capability gates apply before the no-writer fast
-		// path below: a user-required Skill/MCP must not be skippable by
-		// answering from ordinary reads alone.
-		if msg := a.capabilityGateFailure(); msg != "" {
-			out.applies = true
-			out.missingCapabilities++
-			missing = append(missing, msg)
-		}
-		if a.deliveryPersistentExpected && !a.deliveryMutationExpected && !a.evidence.HasSuccessfulMutationOtherThan("remember") {
-			// A durable-memory-only request has its own concrete receipt contract.
-			// It must not inherit code-delivery todo/test/diff/review ceremonies;
-			// any unrelated mutation falls through to the full contract below.
-			out.applies = true
-			if len(missing) > 0 {
-				out.reason = strings.Join(missing, "; ")
-			}
-			return out
-		}
-	}
-	if !hasWriter {
-		if len(missing) > 0 {
-			if a.loopGuardAllowsFinal() {
-				return out
-			}
-			out.reason = strings.Join(missing, "; ")
-		}
-		return out
-	}
-	hasProjectChecks := len(a.projectChecks) > 0
-	hasTodoReceipt := a.evidence.HasSuccessfulTodoWrite()
-	if !a.deliveryProfile && !hasProjectChecks && !hasTodoReceipt && len(missing) == 0 {
-		return finalReadinessCheck{}
-	}
-	out.applies = true
-	if a.deliveryProfile {
-		criteriaEstablished := a.deliveryCriteriaEstablished || (checkpointApplies && checkpoint.CriteriaEstablished)
-		if !criteriaEstablished {
-			out.missingAcceptanceCriteria++
-			missing = append(missing, "establish concrete acceptance criteria with todo_write before changing state")
-		}
-		hasCompleteStep := a.evidence.HasSuccessfulCompleteStepAfter(writer)
-		if !hasCompleteStep {
-			out.missingSignoff++
-			missing = append(missing, "call complete_step after the latest mutation")
-		}
-		if !a.evidence.HasSuccessfulDeliverySignoffAfter(writer) {
-			out.missingVerification++
-			missing = append(missing, "run relevant verification after the latest mutation and cite that successful command in complete_step")
-		}
-		if deliveryMutation && !a.evidence.HasSuccessfulReviewAfter(writer) {
-			out.missingReview++
-			missing = append(missing, "inspect the changed result after the latest mutation (read the touched file or run git diff/status)")
-		}
-		if msg := a.deliveryReviewGateFailure(); msg != "" {
-			out.missingReview++
-			missing = append(missing, msg)
-		}
-		// The capability gate already ran before the no-writer fast path above.
-	}
-	for _, check := range a.projectChecks {
-		if deliveryVerificationOnly {
-			break
-		}
-		command := strings.TrimSpace(check.Command)
-		if command == "" {
-			continue
-		}
-		if !a.evidence.HasSuccessfulCommandAfter(command, writer) {
-			out.missingProjectChecks++
-			missing = append(missing, fmt.Sprintf("run %q from %s after the latest write", command, finalReadinessCheckSource(check)))
-		}
-	}
-
-	if len(missing) == 0 {
-		return out
-	}
-	if a.loopGuardAllowsFinal() {
-		return out
-	}
-	out.reason = strings.Join(missing, "; ")
-	return out
-}
-
 // DeliveryCheckpoint returns the compact Goal-scoped delivery state. It is safe
 // to persist next to the Goal sidecar because it contains no raw arguments.
 func (a *Agent) DeliveryCheckpoint() evidence.DeliveryCheckpoint {
-	return a.deliveryCheckpoint
+	return a.task.checkpoint
 }
 
 // RestoreDeliveryCheckpoint seeds a rebuilt controller before its next Goal
@@ -1827,35 +1338,35 @@ func (a *Agent) RestoreDeliveryCheckpoint(checkpoint evidence.DeliveryCheckpoint
 	if checkpoint.ScopeID == "" {
 		return
 	}
-	a.deliveryCheckpoint = checkpoint
-	a.deliveryScopeID = checkpoint.ScopeID
+	a.task.checkpoint = checkpoint
+	a.task.scopeID = checkpoint.ScopeID
 }
 
 // PrepareDeliveryRecovery preserves the exhausted turn's evidence for exactly
 // one explicit continuation. It returns false when there is no matching
 // readiness failure, so normal follow-up turns cannot inherit stale mutations.
 func (a *Agent) PrepareDeliveryRecovery() bool {
-	if !a.deliveryProfile || !a.deliveryRecoveryPending {
+	if !a.deliveryProfile || !a.pending.deliveryRecovery {
 		return false
 	}
-	a.preserveEvidenceOnce = true
-	a.deliveryRecoveryPending = false
+	a.pending.preserveEvidence = true
+	a.pending.deliveryRecovery = false
 	return true
 }
 
 func (a *Agent) updateDeliveryCheckpoint(runErr error) {
-	if !a.deliveryScopeActive || a.deliveryScopeID == "" || a.evidence == nil {
+	if !a.turn.deliveryScopeActive || a.task.scopeID == "" || a.task.ledger == nil {
 		return
 	}
-	cp := a.deliveryCheckpoint
-	if cp.ScopeID != a.deliveryScopeID {
-		cp = evidence.DeliveryCheckpoint{ScopeID: a.deliveryScopeID}
+	cp := a.task.checkpoint
+	if cp.ScopeID != a.task.scopeID {
+		cp = evidence.DeliveryCheckpoint{ScopeID: a.task.scopeID}
 	}
-	cp.CriteriaEstablished = cp.CriteriaEstablished || a.deliveryCriteriaEstablished || a.evidence.HasSuccessfulTodoWrite()
-	cp.WorkObserved = cp.WorkObserved || a.evidence.HasSuccessfulWorkReceipt()
-	persistentOnlyReady := a.deliveryPersistentExpected && !a.deliveryMutationExpected &&
-		a.evidence.HasSuccessfulToolReceipt("remember") && !a.evidence.HasSuccessfulMutationOtherThan("remember")
-	if _, ok := a.evidence.LatestSuccessfulMutationIndex(); ok && !persistentOnlyReady {
+	cp.CriteriaEstablished = cp.CriteriaEstablished || a.turn.deliveryCriteriaEstablished || a.task.ledger.HasSuccessfulTodoWrite()
+	cp.WorkObserved = cp.WorkObserved || a.task.ledger.HasSuccessfulWorkReceipt()
+	persistentOnlyReady := a.turn.deliveryPersistentExpected && !a.turn.deliveryMutationExpected &&
+		a.task.ledger.HasSuccessfulToolReceipt("remember") && !a.task.ledger.HasSuccessfulMutationOtherThan("remember")
+	if _, ok := a.task.ledger.LatestSuccessfulMutationIndex(); ok && !persistentOnlyReady {
 		cp.MutationObserved = true
 		cp.PendingMutation = true
 	}
@@ -1865,84 +1376,33 @@ func (a *Agent) updateDeliveryCheckpoint(runErr error) {
 	if runErr == nil && cp.PendingMutation && a.deliveryMutationCheckpointReady() {
 		cp.PendingMutation = false
 	}
-	a.deliveryCheckpoint = cp
+	a.task.checkpoint = cp
 }
 
 func (a *Agent) deliveryMutationCheckpointReady() bool {
-	if a.evidence == nil || !a.deliveryCriteriaEstablished {
+	if a.task.ledger == nil || !a.turn.deliveryCriteriaEstablished {
 		return false
 	}
-	mutation, ok := a.evidence.LatestSuccessfulMutationIndex()
+	mutation, ok := a.task.ledger.LatestSuccessfulMutationIndex()
 	if !ok {
 		mutation = -1
 	}
-	return a.evidence.HasSuccessfulCompleteStepAfter(mutation) &&
-		a.evidence.HasSuccessfulDeliverySignoffAfter(mutation) &&
-		a.evidence.HasSuccessfulReviewAfter(mutation) &&
+	return a.task.ledger.HasSuccessfulCompleteStepAfter(mutation) &&
+		a.task.ledger.HasSuccessfulDeliverySignoffAfter(mutation) &&
+		a.task.ledger.HasSuccessfulReviewAfter(mutation) &&
 		a.deliveryReviewGateFailure() == ""
 }
 
-func finalReadinessIncompleteTodos(items []evidence.TodoStepMatch) string {
-	parts := make([]string, 0, len(items))
-	for _, item := range items {
-		label := strings.TrimSpace(item.Content)
-		if label == "" {
-			label = fmt.Sprintf("todo %d", item.Index)
-		}
-		parts = append(parts, fmt.Sprintf("%s: %s", label, item.Status))
-	}
-	return "latest successful todo_write still has incomplete items: " + strings.Join(parts, ", ")
-}
-
 func (a *Agent) setTodoState(todos []evidence.TodoItem) {
-	a.todoMu.Lock()
-	a.todoState = evidence.NormalizeSerialTodos(todos)
-	a.todoMu.Unlock()
-}
-
-// SeedTodoState initializes the canonical task list from a host-generated
-// starter list, such as an approved plan. A new host seed replaces stale state
-// from earlier work so complete_step matches the plan the UI just displayed.
-func (a *Agent) SeedTodoState(todos []evidence.TodoItem) {
-	if len(todos) == 0 {
-		return
-	}
-	a.setTodoState(todos)
-}
-
-// ReplaceTodoState mirrors a host-generated todo list into the canonical state.
-// It is used when the host, rather than the model, owns the full state transition.
-func (a *Agent) ReplaceTodoState(todos []evidence.TodoItem) {
-	a.setTodoState(todos)
-	a.recordTodoState(a.CanonicalTodoState())
-}
-
-// CanonicalTodoState returns a copy of the host-reconstructed task list.
-func (a *Agent) CanonicalTodoState() []evidence.TodoItem {
-	a.todoMu.Lock()
-	defer a.todoMu.Unlock()
-	return append([]evidence.TodoItem(nil), a.todoState...)
-}
-
-func (a *Agent) incompleteCanonicalTodos() ([]evidence.TodoStepMatch, bool) {
-	a.todoMu.Lock()
-	defer a.todoMu.Unlock()
-	if len(a.todoState) == 0 {
-		return nil, false
-	}
-	return evidence.IncompleteTodos(a.todoState), true
-}
-
-func (a *Agent) hasIncompleteCanonicalCriteria() bool {
-	a.todoMu.Lock()
-	defer a.todoMu.Unlock()
-	return len(a.todoState) > 0 && len(evidence.IncompleteTodos(a.todoState)) > 0
+	a.sess.todoMu.Lock()
+	a.sess.todoState = evidence.NormalizeSerialTodos(todos)
+	a.sess.todoMu.Unlock()
 }
 
 func (a *Agent) hasActiveCanonicalTodo() bool {
-	a.todoMu.Lock()
-	defer a.todoMu.Unlock()
-	for _, todo := range a.todoState {
+	a.sess.todoMu.Lock()
+	defer a.sess.todoMu.Unlock()
+	for _, todo := range a.sess.todoState {
 		if canonicalTodoStatus(todo.Status) == "in_progress" {
 			return true
 		}
@@ -1951,11 +1411,11 @@ func (a *Agent) hasActiveCanonicalTodo() bool {
 }
 
 func (a *Agent) canonicalTodoProgress() (int, bool) {
-	a.todoMu.Lock()
-	defer a.todoMu.Unlock()
+	a.sess.todoMu.Lock()
+	defer a.sess.todoMu.Unlock()
 	completed := 0
 	incomplete := false
-	for _, todo := range a.todoState {
+	for _, todo := range a.sess.todoState {
 		status := canonicalTodoStatus(todo.Status)
 		if status == "completed" {
 			completed++
@@ -1987,44 +1447,20 @@ func registryHasWriterTools(reg *tool.Registry) bool {
 // synthetic todo_write so the task panel reflects it without the model
 // re-sending the whole list. No-op when nothing matches or it is already done.
 func (a *Agent) advanceCanonicalTodo(step string) {
-	a.todoMu.Lock()
-	if len(a.todoState) == 0 {
-		a.todoMu.Unlock()
+	a.sess.todoMu.Lock()
+	if len(a.sess.todoState) == 0 {
+		a.sess.todoMu.Unlock()
 		return
 	}
-	m, ok := evidence.MatchStep(step, a.todoState)
-	if !ok || !evidence.AdvanceSerialTodo(a.todoState, m.Index-1) {
-		a.todoMu.Unlock()
+	m, ok := evidence.MatchStep(step, a.sess.todoState)
+	if !ok || !evidence.AdvanceSerialTodo(a.sess.todoState, m.Index-1) {
+		a.sess.todoMu.Unlock()
 		return
 	}
-	snapshot := append([]evidence.TodoItem(nil), a.todoState...)
-	a.todoMu.Unlock()
+	snapshot := append([]evidence.TodoItem(nil), a.sess.todoState...)
+	a.sess.todoMu.Unlock()
 	a.recordTodoState(snapshot)
 	a.emitTodoState(snapshot, m.Index)
-}
-
-// recordTodoState logs the host-advanced list as a synthetic todo_write receipt
-// so the per-turn final gate (which reads the ledger's latest todo_write) sees
-// the advance — the model no longer has to re-send a todo_write to mark the
-// completion. It bypasses the todo_write tool, so the completion-transition
-// guard never runs on it.
-func (a *Agent) recordTodoState(todos []evidence.TodoItem) {
-	if a.evidence == nil {
-		return
-	}
-	args, err := json.Marshal(map[string]any{"todos": todos})
-	if err != nil {
-		return
-	}
-	a.evidence.Record(evidence.ReceiptFromToolCall("todo_write", json.RawMessage(args), true, true))
-}
-
-func canonicalTodoStatus(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "pending"
-	}
-	return s
 }
 
 // emitTodoState emits a synthetic todo_write event so the frontend task panel
@@ -2037,9 +1473,9 @@ func (a *Agent) emitTodoState(todos []evidence.TodoItem, itemIndex int) {
 	}
 	id := fmt.Sprintf("host-advance-%d-%d", a.hostAdvanceSeq.Add(1), itemIndex)
 	t := event.Tool{ID: id, Name: "todo_write", Args: string(args), ReadOnly: true}
-	a.sink.Emit(event.Event{Kind: event.ToolDispatch, Tool: t})
+	a.svc.sink.Emit(event.Event{Kind: event.ToolDispatch, Tool: t})
 	t.Output = "task list advanced by complete_step"
-	a.sink.Emit(event.Event{Kind: event.ToolResult, Tool: t})
+	a.svc.sink.Emit(event.Event{Kind: event.ToolResult, Tool: t})
 }
 
 // RebuildTodoState re-derives canonical task state from the current session
@@ -2107,17 +1543,6 @@ func toolResultFailed(content string) bool {
 		strings.HasPrefix(content, "blocked:") ||
 		strings.HasPrefix(content, "Error:") ||
 		strings.HasPrefix(content, "[error")
-}
-
-func finalReadinessCheckSource(check instruction.VerifyCheck) string {
-	source := strings.TrimSpace(check.SourcePath)
-	if source == "" {
-		source = "project memory"
-	}
-	if check.Line > 0 {
-		return fmt.Sprintf("%s:%d", source, check.Line)
-	}
-	return source
 }
 
 func shouldNudgeExecutorHandoff(input, answer string) bool {
@@ -2359,7 +1784,7 @@ func (a *Agent) streamWithFrozen(ctx context.Context, turn int, sink event.Sink,
 	// up we buffer reasoning silently and emit the transformed text once after the
 	// stream. With no such hook the reasoning streams live, chunk by chunk, as
 	// before — the common case must not lose its live "thinking…" display.
-	transformReasoning := a.hooks != nil && a.hooks.HasPostLLMCall()
+	transformReasoning := a.svc.hooks != nil && a.svc.hooks.HasPostLLMCall()
 
 	var text, reasoning strings.Builder
 	var signature string                    // provider-issued proof for the reasoning (Anthropic thinking)
@@ -2386,14 +1811,14 @@ func (a *Agent) streamWithFrozen(ctx context.Context, turn int, sink event.Sink,
 		original := reasoning.String()
 		display = original
 		if transformReasoning && original != "" {
-			display = a.hooks.PostLLMCall(ctx, original, turn)
+			display = a.svc.hooks.PostLLMCall(ctx, original, turn)
 			if display != "" {
 				sink.Emit(event.Event{Kind: event.Reasoning, Text: display})
 			}
 		}
 		stored = display
 		providerBound := signature != "" || reasoningID != "" || reasoningStatus != ""
-		if providerBound || provider.RequiresReasoningRoundTrip(a.prov) || (len(calls) > 0 && provider.RequiresToolCallReasoning(a.prov)) {
+		if providerBound || provider.RequiresReasoningRoundTrip(a.svc.prov) || (len(calls) > 0 && provider.RequiresToolCallReasoning(a.svc.prov)) {
 			stored = original
 		}
 		return stored, display
@@ -2524,10 +1949,10 @@ func (a *Agent) streamWithFrozen(ctx context.Context, turn int, sink event.Sink,
 				responsesItems = append(responsesItems, append(json.RawMessage(nil), chunk.ResponsesItem...))
 			}
 		case provider.ChunkUsage:
-			usage, a.lastReasoning = chunk.Usage, chunk.Usage.ReasoningTokens
+			usage, a.turn.lastReasoning = chunk.Usage, chunk.Usage.ReasoningTokens
 			a.storeLatestRequestUsage(chunk.Usage)
-			a.sessCacheHit.Add(int64(chunk.Usage.CacheHitTokens))
-			a.sessCacheMiss.Add(int64(chunk.Usage.CacheMissTokens))
+			a.sess.cacheHit.Add(int64(chunk.Usage.CacheHitTokens))
+			a.sess.cacheMiss.Add(int64(chunk.Usage.CacheMissTokens))
 		case provider.ChunkError:
 			if provider.IsStreamInterrupted(chunk.Err) {
 				stored, _ := finishReasoning()
@@ -2616,7 +2041,7 @@ func (a *Agent) recordInterruptedDisplay(text, reasoning string, calls []provide
 			interrupted = append(interrupted, name)
 		}
 	}
-	a.session.Add(provider.Message{
+	a.sess.conversation.Add(provider.Message{
 		Role:             provider.RoleTool,
 		Content:          text,
 		ReasoningContent: reasoning,
@@ -2635,12 +2060,12 @@ func (a *Agent) recordInterruptedDisplay(text, reasoning string, calls []provide
 }
 
 func (a *Agent) capturePrefixShape(schemas []provider.ToolSchema) PrefixShape {
-	return CaptureShape(a.systemPrompt(), schemas, a.session.RewriteVersion())
+	return CaptureShape(a.systemPrompt(), schemas, a.sess.conversation.RewriteVersion())
 }
 
 func (a *Agent) systemPrompt() string {
 	var b strings.Builder
-	for _, m := range a.session.Messages {
+	for _, m := range a.sess.conversation.Messages {
 		if m.Role != provider.RoleSystem {
 			continue
 		}
@@ -2704,7 +2129,7 @@ func toProviderToolExecution(in *tool.ShellExecution) *provider.ToolExecution {
 }
 
 func (a *Agent) emitFullToolDispatch(ctx context.Context, c provider.ToolCall, refreshed bool) {
-	t, _, ambiguous := a.tools.ResolveCall(c.Name)
+	t, _, ambiguous := a.svc.tools.ResolveCall(c.Name)
 	ok := t != nil && len(ambiguous) == 0
 	ev := event.Tool{ID: c.ID, Name: c.Name, Args: c.Arguments, ReadOnly: ok && t.ReadOnly(), Refreshed: refreshed}
 	ev.FileDiff = event.FileDiff{Diff: c.Diff, Added: c.Added, Removed: c.Removed}
@@ -2720,7 +2145,7 @@ func (a *Agent) emitFullToolDispatch(ctx context.Context, c provider.ToolCall, r
 			ev.Profile = pr.ResolveProfile(json.RawMessage(c.Arguments))
 		}
 	}
-	a.sink.Emit(event.Event{Kind: event.ToolDispatch, Tool: ev})
+	a.svc.sink.Emit(event.Event{Kind: event.ToolDispatch, Tool: ev})
 }
 
 // emitResolvedToolDispatch upserts the real target classification of a stable
@@ -2731,13 +2156,13 @@ func (a *Agent) emitResolvedToolDispatch(c provider.ToolCall) {
 		return
 	}
 	if c.ResolvedName != "" && c.ResolvedName != c.Name {
-		EmitProxyAudit(a.sink, tool.ResolvedCall{
+		EmitProxyAudit(a.svc.sink, tool.ResolvedCall{
 			DisplayName:  c.Name,
 			TargetName:   c.ResolvedName,
 			CapabilityID: c.CapabilityID,
 		})
 	}
-	a.sink.Emit(event.Event{Kind: event.ToolDispatch, Tool: event.Tool{
+	a.svc.sink.Emit(event.Event{Kind: event.ToolDispatch, Tool: event.Tool{
 		ID:           c.ID,
 		Name:         c.Name,
 		Args:         c.Arguments,
@@ -2783,7 +2208,7 @@ func (a *Agent) withPreviewFileDiffs(ctx context.Context, calls []provider.ToolC
 		if out[i].Diff != "" || out[i].Added != 0 || out[i].Removed != 0 {
 			continue
 		}
-		t, _, ambiguous := a.tools.ResolveCall(out[i].Name)
+		t, _, ambiguous := a.svc.tools.ResolveCall(out[i].Name)
 		ok := t != nil && len(ambiguous) == 0
 		if !ok {
 			continue
@@ -2795,189 +2220,6 @@ func (a *Agent) withPreviewFileDiffs(ctx context.Context, calls []provider.ToolC
 		}
 	}
 	return out
-}
-
-// stormBreakThreshold is how many times in a row the same tool may fail the same
-// way before the loop stops echoing the raw error back and instead returns a
-// directive to change approach. Two natural self-corrections are healthy; the
-// third identical failure is a death-spiral — the dominant case being a tool call
-// whose arguments are truncated at the output-token ceiling, which the model then
-// re-emits (re-worded but still over-long), truncating the same way again.
-const stormBreakThreshold = 3
-
-// repeatSuccessBreakThreshold is how many identical write-like successes the
-// agent allows before refusing another copy in the same user turn. Two gives the
-// model room for a natural self-correction; the third repeat is usually a
-// no-op/write loop and should be redirected to a different tool or final answer.
-const repeatSuccessBreakThreshold = 2
-
-const (
-	// todoProgressNudgeRounds is the first adaptive checkpoint. The host asks
-	// the model to reassess, but keeps the turn alive so it can recover.
-	todoProgressNudgeRounds = 8
-	// maxTodoStallRounds pauses only after the reassessment also failed to
-	// produce a new completion or unique host-observed work receipt.
-	maxTodoStallRounds = 16
-)
-
-func todoProgressNudgeMessage(rounds int) string {
-	return fmt.Sprintf("Host progress check: the current todo has produced no new completion, unique read, command, or mutation for %d tool-call rounds. Reassess before using more tools: sign off the current item if it is done, narrow the remaining work without replacing the active item, or explain/ask about a real blocker. Do not repeat reads, commands, or writes just to reset this guard.", rounds)
-}
-
-// loopGuardBlockErrMsg is the errMsg carried by a repeat-success loop-guard
-// block. applyStormBreaker matches it to arm the final-readiness loop-guard
-// pass, since that guard also invites the model to report the blocker.
-const loopGuardBlockErrMsg = "blocked by loop guard"
-
-// applyStormBreaker detects a run of zero-progress turns and, past the
-// threshold, rewrites the model-facing result (results[0]) into a directive to
-// change approach. Two detectors, because a stuck model varies its retries two
-// ways. The signature detector keys on each call's (tool, error/blocker) — not
-// its args — since a stuck model reworks the arguments cosmetically while
-// hitting the same host refusal or failure (see the stormSig field doc). The
-// streak detector counts consecutive turns in which every call was blocked,
-// regardless of shape: rotating tools, reordering a batch, or a blocker whose
-// text varies per attempt escapes the signature but is still zero progress —
-// only a host refusal (not a plain error) proves that, so the streak requires
-// blocked outcomes. Any success resets both. When a guard fires — or when a
-// call in the batch was already blocked by the per-call repeat-success guard —
-// the final-readiness loop-guard pass is armed so the model may report the
-// blocker (see loopGuardAllowsFinal). The hard maxSteps guard remains the
-// ultimate backstop; this just keeps the loop from burning that whole budget
-// bouncing off the same host refusals.
-func (a *Agent) applyStormBreaker(calls []provider.ToolCall, outcomes []toolOutcome, results []string, receiptMark int) {
-	allBlocked := len(outcomes) > 0
-	for _, outcome := range outcomes {
-		if !outcome.blocked {
-			allBlocked = false
-			break
-		}
-	}
-	if allBlocked {
-		a.blockedTurnStreak++
-	} else {
-		a.blockedTurnStreak = 0
-	}
-	for _, outcome := range outcomes {
-		if outcome.blocked && outcome.errMsg == loopGuardBlockErrMsg {
-			a.armLoopGuardPass(receiptMark)
-			break
-		}
-	}
-
-	sig, ok := batchStormSignature(calls, outcomes)
-	switch {
-	case !ok:
-		a.stormSig, a.stormCount = "", 0
-	case sig != a.stormSig:
-		a.stormSig, a.stormCount = sig, 1
-	default:
-		a.stormCount++
-	}
-	stormHit := ok && a.stormCount >= stormBreakThreshold
-	streakHit := allBlocked && a.blockedTurnStreak >= stormBreakThreshold
-	if !stormHit && !streakHit {
-		return
-	}
-
-	const blockedAdvice = "Change approach: do not keep retrying a blocked tool by changing the tool, command, or arguments. Respect the permission, plan-mode, hook, or loop-guard blocker; use an already-allowed tool, ask the user for the specific approval or choice if appropriate, or explain the blocker in your final answer."
-	var guard, detail string
-	if stormHit {
-		subject := fmt.Sprintf("%q", calls[0].Name)
-		short := calls[0].Name
-		if len(calls) > 1 {
-			subject = fmt.Sprintf("this batch of %d tool calls", len(calls))
-			short = fmt.Sprintf("a batch of %d calls", len(calls))
-		}
-		anyBlocked := false
-		for _, outcome := range outcomes {
-			if outcome.blocked {
-				anyBlocked = true
-				break
-			}
-		}
-		action := "failed"
-		advice := "Change approach: if an argument is being truncated, write less in one call and split the work into several smaller calls; otherwise fix the arguments, use a different tool, or explain the blocker in your final answer."
-		if anyBlocked {
-			action = "been blocked or failed"
-			advice = blockedAdvice
-		}
-		guard = fmt.Sprintf(
-			"[loop guard] %s has now %s %d times in a row with the same host response. Re-sending it — even with the wording changed — will not help: the calls keep hitting the same outcome. %s",
-			subject, action, a.stormCount, advice)
-		detail = fmt.Sprintf(
-			"loop guard: %s hit the same host response %d× — nudging the model to change approach",
-			short, a.stormCount)
-	} else {
-		guard = fmt.Sprintf(
-			"[loop guard] every tool call in the last %d turns has been blocked by the host (permission, plan mode, hook, or loop guard). Switching tools, reordering calls, or rewording arguments will not help while the blockers stand. %s",
-			a.blockedTurnStreak, blockedAdvice)
-		detail = fmt.Sprintf(
-			"loop guard: every tool call blocked %d turns in a row — nudging the model to change approach",
-			a.blockedTurnStreak)
-	}
-	results[0] = outcomes[0].output + "\n\n" + guard
-	a.sink.Emit(event.Event{Kind: event.Notice, Level: event.LevelInfo, Code: event.NoticeCodeLoopGuard, Text: loopGuardNoticeText(), Detail: detail})
-	a.armLoopGuardPass(receiptMark)
-}
-
-func loopGuardNoticeText() string {
-	return "The assistant is not making progress; asking it to change approach."
-}
-
-// batchStormSignature returns a per-turn fixation signature — each call's
-// (name, error/blocker) in order — and ok=true only when every call errored or
-// was blocked. ok=false (any success) means the turn made progress, so the
-// caller resets the counter. Keying on the host response rather than the args is
-// deliberate: a stuck model reworks the arguments while hitting the same
-// response, so identical-args matching would miss the loop.
-func batchStormSignature(calls []provider.ToolCall, outcomes []toolOutcome) (string, bool) {
-	if len(calls) == 0 {
-		return "", false
-	}
-	var sb strings.Builder
-	for i := range calls {
-		if outcomes[i].errMsg == "" {
-			return "", false
-		}
-		sb.WriteString(calls[i].Name)
-		sb.WriteByte(0)
-		sb.WriteString(outcomes[i].errMsg)
-		sb.WriteByte(0)
-	}
-	return sb.String(), true
-}
-
-// toolOutcome is one tool call's result, split into the model-facing output and
-// the display-facing notice bits. errMsg is the short failure reason (empty on
-// success) — a refused call, an unknown tool, or an execution error — so a sink
-// renders the result as failed ("⊘ name <errMsg>" / a red card) instead of OK;
-// blocked narrows that to a refusal (plan mode / permission). truncMsg is set
-// (without the "· " prefix) when the output was head+tailed. images carries
-// data URLs from a tool.ImageTool result; they ride outside output so text
-// truncation can never corrupt an image payload.
-type toolOutcome struct {
-	output                     string
-	images                     []string
-	blocked                    bool
-	errMsg                     string
-	truncated                  bool
-	truncMsg                   string
-	resolved                   bool
-	resolvedName               string
-	capabilityID               string
-	resolvedReadOnly, executed bool
-	workspaceMutation          *event.WorkspaceMutation
-	effective                  workspaceEffectiveCall
-	// execution is local shell metadata (optional). Provider messages strip it
-	// via ModelMessages; UI/event sinks surface it on ToolResult cards.
-	execution *tool.ShellExecution
-	// recoveryGeneration is the gate generation captured before execution so
-	// ObserveResult can ignore stale results after a mode switch.
-	recoveryGeneration uint64
-	// recoveryStopTurn is set when Auto Episode budgets are exhausted.
-	recoveryStopTurn   bool
-	recoveryStopReason string
 }
 
 // completedMCPConnect recognizes a synthetic cache-miss connect call whose
@@ -3003,24 +2245,24 @@ func completedMCPConnect(reg *tool.Registry, name string) (string, bool) {
 // task list. Initial plans and progress-only status updates stay on the fast
 // path; changing step identity, order, or hierarchy while work remains is a
 // semantic transition for the independent Auto reviewer.
-func (a *Agent) recoveryPlanTransition(toolName string, args json.RawMessage) (bool, string, string) {
+func (a *Agent) recoveryPlanTransition(toolName string, args json.RawMessage) (bool, string, string, string) {
 	if a == nil || toolName != "todo_write" || a.planMode.Load() {
-		return false, "", ""
+		return false, "", "", ""
 	}
 	before := a.CanonicalTodoState()
 	if len(before) == 0 || len(evidence.IncompleteTodos(before)) == 0 {
-		return false, "", ""
+		return false, "", "", ""
 	}
 	after := evidence.ReceiptFromToolCall("todo_write", args, true, true).Todos
 	if len(after) == 0 || evidence.ValidateSerialTodos(after) != nil || !evidence.PreservesCompletedTodoPositions(before, after) {
 		// Let todo_write report malformed or invalid state directly; an invalid
 		// task list is not a meaningful plan proposal for the reviewer.
-		return false, "", ""
+		return false, "", "", ""
 	}
 	if samePlanStructure(before, after) {
-		return false, "", ""
+		return false, "", "", ""
 	}
-	return true, planReviewText(before), planReviewText(after)
+	return true, planReviewText(before), planReviewText(after), planTransitionDiff(before, after)
 }
 
 func samePlanStructure(a, b []evidence.TodoItem) bool {
@@ -3253,10 +2495,10 @@ func (a *Agent) planModeDecision(toolName string, readOnly bool, safety planmode
 
 func (a *Agent) repeatedSuccessBlock(call provider.ToolCall, t tool.Tool) (string, bool) {
 	sig, ok := repeatSuccessSignature(call, t)
-	if !ok || a.repeatSuccessCounts == nil {
+	if !ok || a.turn.repeatSuccessCounts == nil {
 		return "", false
 	}
-	count := a.repeatSuccessCounts[sig]
+	count := a.turn.repeatSuccessCounts[sig]
 	if count < repeatSuccessBreakThreshold {
 		return "", false
 	}
@@ -3266,15 +2508,15 @@ func (a *Agent) repeatedSuccessBlock(call provider.ToolCall, t tool.Tool) (strin
 }
 
 func (a *Agent) staleAnchorEditBlock(call provider.ToolCall) (string, bool) {
-	if a.evidence == nil || !anchorBasedEditTool(call.Name) {
+	if a.task.ledger == nil || !anchorBasedEditTool(call.Name) {
 		return "", false
 	}
 	rec := evidence.ReceiptFromToolCall(call.Name, json.RawMessage(call.Arguments), true, false)
 	if len(rec.Paths) == 0 {
 		return "", false
 	}
-	writeIndex, ok := a.evidence.LatestSuccessfulWriteIndex(rec.Paths)
-	if !ok || a.evidence.HasSuccessfulAnchorRefreshReadAfter(rec.Paths, writeIndex) {
+	writeIndex, ok := a.task.ledger.LatestSuccessfulWriteIndex(rec.Paths)
+	if !ok || a.task.ledger.HasSuccessfulAnchorRefreshReadAfter(rec.Paths, writeIndex) {
 		return "", false
 	}
 	return fmt.Sprintf(
@@ -3301,10 +2543,10 @@ func (a *Agent) recordRepeatSuccess(call provider.ToolCall, t tool.Tool) {
 	if !ok {
 		return
 	}
-	if a.repeatSuccessCounts == nil {
-		a.repeatSuccessCounts = make(map[string]int)
+	if a.turn.repeatSuccessCounts == nil {
+		a.turn.repeatSuccessCounts = make(map[string]int)
 	}
-	a.repeatSuccessCounts[sig]++
+	a.turn.repeatSuccessCounts[sig]++
 }
 
 func repeatSuccessSignature(call provider.ToolCall, t tool.Tool) (string, bool) {
@@ -3498,7 +2740,7 @@ func isBackgroundTaskCall(args string) bool {
 // toolReadOnly reports a tool's ReadOnly classification by name (false for an
 // unknown tool), for stamping early ToolDispatch events.
 func (a *Agent) toolReadOnly(name string) bool {
-	t, _, ambiguous := a.tools.ResolveCall(name)
+	t, _, ambiguous := a.svc.tools.ResolveCall(name)
 	return t != nil && len(ambiguous) == 0 && t.ReadOnly()
 }
 
@@ -3511,20 +2753,77 @@ func firstLine(s string) string {
 	return s
 }
 
-// truncateToolOutput head+tails s when it exceeds maxToolOutputBytes, slicing
-// on rune boundaries so we never split a multibyte glyph. Returns the possibly
-// trimmed body plus a one-line user-facing notice when truncation happened
-// (empty when it didn't, without the "· " display prefix).
+// truncateToolOutput is the first-visible hard cap for a tool result. Under-cap
+// bodies are returned byte-identical. Over-cap bodies keep a tool-aware head and
+// tail under maxToolOutputBytes; the full original is stored separately as
+// RawContent by the session writer. The bounded form is stable for the message
+// lifetime and is never re-truncated by later maintenance.
 func truncateToolOutput(s string) (string, string) {
+	return truncateToolOutputFor(s, "", "")
+}
+
+// truncateToolOutputFor is the tool-aware first-visible limiter. toolName and
+// toolCallID populate the truncation marker so the model can re-fetch.
+func truncateToolOutputFor(s, toolName, toolCallID string) (string, string) {
 	if len(s) <= maxToolOutputBytes {
 		return s, ""
 	}
-	keep := maxToolOutputBytes / 2
-	head := snapToRuneBoundary(s, 0, keep)
-	tail := snapToRuneBoundary(s, len(s)-keep, len(s))
+	strategy := snipStrategy{head: 40, tail: 40, headChars: 8000, tailChars: 8000}
+	switch {
+	case toolName == "bash" || toolName == "shell" || strings.Contains(toolName, "bash"):
+		strategy = snipStrategy{head: 40, tail: 40, headChars: 8000, tailChars: 8000}
+	case toolName == "read_file" || toolName == "web_fetch" || strings.Contains(toolName, "read"):
+		strategy = snipStrategy{head: 120, tail: 12, headChars: 12000, tailChars: 2000}
+	case toolName == "grep" || toolName == "glob" || toolName == "ls" || toolName == "list_dir":
+		strategy = snipStrategy{head: 80, tail: 8, headChars: 10000, tailChars: 1000}
+	}
+	headKeep := strategy.headChars
+	tailKeep := strategy.tailChars
+	if headKeep+tailKeep > maxToolOutputBytes-512 {
+		headKeep = maxToolOutputBytes * 2 / 3
+		tailKeep = maxToolOutputBytes - headKeep - 512
+	}
+	if headKeep < 1024 {
+		headKeep = maxToolOutputBytes / 2
+		tailKeep = maxToolOutputBytes / 2
+	}
+	// Prefer more tail when the body looks like a failure.
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "error:") || strings.Contains(lower, "panic:") || strings.Contains(lower, "fatal:") {
+		tailKeep = max(tailKeep, maxToolOutputBytes/3)
+		if headKeep+tailKeep > maxToolOutputBytes-512 {
+			headKeep = maxToolOutputBytes - 512 - tailKeep
+		}
+	}
+	head := snapToRuneBoundary(s, 0, headKeep)
+	tail := snapToRuneBoundary(s, len(s)-tailKeep, len(s))
 	omitted := len(s) - len(head) - len(tail)
+	namePart := toolName
+	if namePart == "" {
+		namePart = "tool"
+	}
+	idPart := toolCallID
+	if idPart == "" {
+		idPart = "-"
+	}
 	notice := fmt.Sprintf("tool output truncated: %d of %d bytes elided", omitted, len(s))
-	body := head + fmt.Sprintf("\n\n…[truncated %d of %d bytes — rerun with narrower args to see the middle]…\n\n", omitted, len(s)) + tail
+	marker := fmt.Sprintf(
+		"\n\n…[truncated tool=%s call_id=%s original_bytes=%d kept_bytes=%d — full original retained in canonical transcript; re-read or retry with narrower args]…\n\n",
+		namePart, idPart, len(s), len(head)+len(tail),
+	)
+	body := head + marker + tail
+	if len(body) > maxToolOutputBytes {
+		overflow := len(body) - maxToolOutputBytes
+		trimHead := overflow / 2
+		trimTail := overflow - trimHead
+		if trimHead < len(head) {
+			head = snapToRuneBoundary(head, 0, len(head)-trimHead)
+		}
+		if trimTail < len(tail) {
+			tail = snapToRuneBoundary(tail, trimTail, len(tail))
+		}
+		body = head + marker + tail
+	}
 	return body, notice
 }
 
