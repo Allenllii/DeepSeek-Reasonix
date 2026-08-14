@@ -101,48 +101,35 @@ func (b *Bridge) Lookup(ctx context.Context, query string, limit int, scope stri
 		scope = "project"
 	}
 	args := []string{"lookup", "--query", query, "--limit", itoa(limit), "--scope", scope}
-	return execCLI(ctx, b.cfg.Binary, args)
-}
-
-// LookupHits runs `semantix lookup --json` and returns the structured hits
-// for query, or nil on any failure (soft degrade).
-func (b *Bridge) LookupHits(ctx context.Context, query string, limit int) []LookupHit {
-	if !b.Enabled() || query == "" {
-		return nil
+	out, err := runCLI(ctx, b.cfg.Binary, "", args)
+	if err != nil {
+		return ""
 	}
-	if limit <= 0 {
-		limit = 5
-	}
-	args := []string{"lookup", "--query", query, "--limit", itoa(limit), "--scope", "project", "--json"}
-	return parseLookupEnvelope(execCLI(ctx, b.cfg.Binary, args))
-}
-
-// UsageSavings runs `semantix usage --json` and returns the cumulative
-// savings_usd reported by the kernel, or 0 on any failure (soft degrade).
-func (b *Bridge) UsageSavings(ctx context.Context) float64 {
-	if !b.Enabled() {
-		return 0
-	}
-	return parseUsageSavings(execCLI(ctx, b.cfg.Binary, []string{"usage", "--json"}))
+	return string(out)
 }
 
 // Reuse gathers the per-turn reuse panel data (U33/H4a): the hits for query
-// plus the incremental cost savings since the last snapshot. Kernel
-// unavailable/timed out degrades to a zero summary — the panel hides and the
-// agent main loop never blocks on the kernel.
+// plus the incremental cost savings since the last snapshot, both through
+// the shared protocol client (protocol.go). Kernel unavailable/timed out
+// degrades to a zero summary — the panel hides and the agent main loop
+// never blocks on the kernel.
 func (b *Bridge) Reuse(ctx context.Context, query string) ReuseSummary {
 	if !b.Enabled() || query == "" {
 		return ReuseSummary{}
 	}
-	hits := b.LookupHits(ctx, query, 5)
+	hits, err := Lookup(ctx, b.cfg.Binary, "", query, 5, "project")
+	if err != nil {
+		return ReuseSummary{}
+	}
 	sum := ReuseSummary{Hits: len(hits), Sources: topSources(hits)}
-	savings := b.UsageSavings(ctx)
-	b.mu.Lock()
-	prev := b.lastSavings
-	b.lastSavings = savings
-	b.mu.Unlock()
-	if delta := savings - prev; delta > 0 {
-		sum.SavingsUSD = delta
+	if usage, err := Usage(ctx, b.cfg.Binary, "", ""); err == nil {
+		b.mu.Lock()
+		prev := b.lastSavings
+		b.lastSavings = usage.SavingsUSD
+		b.mu.Unlock()
+		if delta := usage.SavingsUSD - prev; delta > 0 {
+			sum.SavingsUSD = delta
+		}
 	}
 	return sum
 }

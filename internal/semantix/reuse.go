@@ -1,22 +1,8 @@
 package semantix
 
 import (
-	"encoding/json"
 	"strings"
 )
-
-// LookupHit is one structured hit of `semantix lookup --json`. Unknown or
-// missing fields are tolerated: the kernel CLI grows over time (U30 adds
-// source_session) and a field this fork does not know must never break the
-// panel.
-type LookupHit struct {
-	ID            string  `json:"id"`
-	Type          string  `json:"type"`
-	Scope         string  `json:"scope"`
-	Score         float64 `json:"score"`
-	Zone          string  `json:"zone"`
-	SourceSession string  `json:"source_session"`
-}
 
 // ReuseSummary is the per-turn reuse panel payload (U33/H4a): what this turn
 // found in the kernel slice store and what it cost to reuse. A zero value
@@ -60,62 +46,6 @@ func (s ReuseSummary) Line() string {
 	return b.String()
 }
 
-// lookupEnvelope mirrors the kernel CLI's unified JSON envelope for the
-// lookup command. Only the fields this panel needs are decoded.
-type lookupEnvelope struct {
-	OK   bool `json:"ok"`
-	Data []struct {
-		ID            string  `json:"id"`
-		Type          string  `json:"type"`
-		Scope         string  `json:"scope"`
-		Score         float64 `json:"score"`
-		Zone          string  `json:"zone"`
-		SourceSession string  `json:"source_session"`
-	} `json:"data"`
-}
-
-// usageEnvelope mirrors the kernel CLI's unified JSON envelope for the usage
-// command; only savings_usd is decoded.
-type usageEnvelope struct {
-	OK   bool `json:"ok"`
-	Data struct {
-		SavingsUSD float64 `json:"savings_usd"`
-	} `json:"data"`
-}
-
-// parseLookupEnvelope decodes `semantix lookup --json` stdout into hits.
-// Returns nil on malformed or non-ok output (soft degrade).
-func parseLookupEnvelope(out string) []LookupHit {
-	if out == "" {
-		return nil
-	}
-	var env lookupEnvelope
-	if err := json.Unmarshal([]byte(out), &env); err != nil || !env.OK {
-		return nil
-	}
-	hits := make([]LookupHit, 0, len(env.Data))
-	for _, d := range env.Data {
-		hits = append(hits, LookupHit{
-			ID: d.ID, Type: d.Type, Scope: d.Scope,
-			Score: d.Score, Zone: d.Zone, SourceSession: d.SourceSession,
-		})
-	}
-	return hits
-}
-
-// parseUsageSavings decodes `semantix usage --json` stdout into the
-// cumulative savings in USD; 0 on malformed or non-ok output (soft degrade).
-func parseUsageSavings(out string) float64 {
-	if out == "" {
-		return 0
-	}
-	var env usageEnvelope
-	if err := json.Unmarshal([]byte(out), &env); err != nil || !env.OK {
-		return 0
-	}
-	return env.Data.SavingsUSD
-}
-
 // topSources returns the top-3 source sessions by hit frequency, most
 // frequent first. Sessions with an empty id are skipped.
 func topSources(hits []LookupHit) []string {
@@ -131,10 +61,9 @@ func topSources(hits []LookupHit) []string {
 		}
 		counts[s]++
 	}
-	sortBy := func(i, j int) bool { return counts[order[i]] > counts[order[j]] }
 	// insertion sort: n ≤ 50 hits, at most 3 kept — overkill-free.
 	for i := 1; i < len(order); i++ {
-		for j := i; j > 0 && sortBy(j, j-1); j-- {
+		for j := i; j > 0 && counts[order[j]] > counts[order[j-1]]; j-- {
 			order[j], order[j-1] = order[j-1], order[j]
 		}
 	}
@@ -147,26 +76,21 @@ func topSources(hits []LookupHit) []string {
 // formatUSD renders a USD amount without a fixed trailing zero tail
 // (0.0042 → "0.0042", 0.12 → "0.12").
 func formatUSD(v float64) string {
-	s := strings.TrimRight(strings.TrimRight(formatFloat(v), "0"), ".")
+	s := strings.TrimRight(strings.TrimRight(usdFixed(v), "0"), ".")
 	if s == "-0" || s == "" {
 		return "0"
 	}
 	return s
 }
 
-// formatFloat is a tiny dtoa-free float formatter good enough for display.
-func formatFloat(v float64) string {
-	// 4 significant decimals: savings deltas are sub-cent in practice.
-	mult := 1.0
+// usdFixed renders v with up to 4 decimals using integer math (dtoa-free).
+func usdFixed(v float64) string {
 	neg := false
 	if v < 0 {
 		neg = true
 		v = -v
 	}
-	for i := 0; i < 4; i++ {
-		mult *= 10
-	}
-	n := int64(v*mult + 0.5)
+	n := int64(v*10000 + 0.5)
 	intPart := n / 10000
 	fracPart := n % 10000
 	out := itoa64(intPart)
