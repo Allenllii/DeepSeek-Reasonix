@@ -584,7 +584,10 @@ func (a *Agent) decideRound(calls []provider.ToolCall) semantix.RoundPlan {
 // planBatches converts a scheduler plan into the same toolCallBatch shape
 // the static partitionToolCalls produced. The plan preserves provider order,
 // so each group maps to one contiguous batch; empty plans fall back to the
-// static grouping so an unwired scheduler is a no-op.
+// static grouping so an unwired scheduler is a no-op. A plan whose groups do
+// not map back onto the calls list contiguously (duplicate or empty call ids,
+// a drifted scheduler) is dropped wholesale: executing a half-mapped plan
+// would skip calls, so the static grouping runs instead.
 func (a *Agent) planBatches(calls []provider.ToolCall, plan semantix.RoundPlan) []toolCallBatch {
 	if len(plan.ParallelGroups) == 0 {
 		return partitionToolCalls(a.svc.tools, calls)
@@ -593,16 +596,30 @@ func (a *Agent) planBatches(calls []provider.ToolCall, plan semantix.RoundPlan) 
 	for i, c := range calls {
 		idx[c.ID] = i
 	}
-	var batches []toolCallBatch
+	batches := make([]toolCallBatch, 0, len(plan.ParallelGroups))
+	broken := false
 	for _, g := range plan.ParallelGroups {
 		if len(g) == 0 {
 			continue
 		}
 		start, ok := idx[g[0]]
-		if !ok {
-			continue // unknown call id: skip defensively
+		if !ok || start+len(g) > len(calls) {
+			broken = true
+			break
+		}
+		for k, id := range g {
+			if idx[id] != start+k {
+				broken = true
+				break
+			}
+		}
+		if broken {
+			break
 		}
 		batches = append(batches, toolCallBatch{start: start, end: start + len(g), parallel: len(g) > 1})
+	}
+	if broken || len(batches) == 0 {
+		return partitionToolCalls(a.svc.tools, calls)
 	}
 	return batches
 }
