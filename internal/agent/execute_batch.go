@@ -9,6 +9,7 @@ import (
 	"reasonix/internal/event"
 	"reasonix/internal/evidence"
 	"reasonix/internal/provider"
+	"reasonix/internal/semantix"
 	"reasonix/internal/tool"
 )
 
@@ -72,7 +73,10 @@ type toolOutcome struct {
 
 // batchExecution is the result of one provider tool-call batch.
 type batchExecution struct {
-	results            []string
+	results []string
+	// Tier is the scheduler's model-tier decision for this round
+	// ("flash" | "pro"; empty when no scheduler is wired).
+	Tier               string
 	outcomes           []toolOutcome
 	images             [][]string
 	executions         []*tool.ShellExecution
@@ -93,6 +97,11 @@ func (a *Agent) executeBatch(ctx context.Context, turn *turnRuntime, calls []pro
 	for _, c := range calls {
 		a.emitFullToolDispatch(ctx, c, false)
 	}
+
+	// P3 scheduler: decide parallel groups + tier once per round. The plan
+	// replaces the static partitionToolCalls grouping below; when no
+	// scheduler is wired (nil), the static grouping is used unchanged.
+	plan := a.decideRound(calls)
 
 	results := make([]string, len(calls))
 	outcomes := make([]toolOutcome, len(calls))
@@ -136,6 +145,7 @@ func (a *Agent) executeBatch(ctx context.Context, turn *turnRuntime, calls []pro
 			return
 		}
 		outcomes[i] = a.executeOne(ctx, turn, calls[i])
+		a.observeSched(calls[i], outcomes[i])
 		recordWorkspaceMutation(a.svc.sink, outcomes[i].workspaceMutation)
 		if outcomes[i].executed {
 			surfaceWriters[i] = outcomes[i].workspaceMutation != nil
@@ -258,7 +268,7 @@ func (a *Agent) executeBatch(ctx context.Context, turn *turnRuntime, calls []pro
 		mutationBatchStop = true
 	}
 
-	for _, batch := range partitionToolCalls(a.svc.tools, calls) {
+	for _, batch := range a.planBatches(calls, plan) {
 		if ctx.Err() != nil {
 			markCancelled(batch.start)
 			break
@@ -401,6 +411,7 @@ func (a *Agent) executeBatch(ctx context.Context, turn *turnRuntime, calls []pro
 	return batchExecution{
 		results:            results,
 		outcomes:           outcomes,
+		Tier:               plan.Tier,
 		images:             images,
 		executions:         executions,
 		recoveryStopTurn:   recoveryBatchStop,
@@ -549,4 +560,59 @@ launch:
 	}
 	wg.Wait()
 	return ranUntil
+}
+
+// decideRound runs the P3 scheduler for one tool round. Returns the zero
+// RoundPlan when no scheduler is wired so callers degrade to the static
+// grouping (partitionToolCalls).
+func (a *Agent) decideRound(calls []provider.ToolCall) semantix.RoundPlan {
+	if a.sched == nil {
+		return semantix.RoundPlan{}
+	}
+	info := make([]semantix.ToolCallInfo, len(calls))
+	for i, c := range calls {
+		t, _, ambiguous := a.svc.tools.ResolveCall(c.Name)
+		ro := false
+		if t != nil && len(ambiguous) == 0 {
+			ro = t.ReadOnly()
+		}
+		info[i] = semantix.ToolCallInfo{CallID: c.ID, Name: c.Name, ReadOnly: ro}
+	}
+	return a.sched.DecideRound(info)
+}
+
+// planBatches converts a scheduler plan into the same toolCallBatch shape
+// the static partitionToolCalls produced. The plan preserves provider order,
+// so each group maps to one contiguous batch; empty plans fall back to the
+// static grouping so an unwired scheduler is a no-op.
+func (a *Agent) planBatches(calls []provider.ToolCall, plan semantix.RoundPlan) []toolCallBatch {
+	if len(plan.ParallelGroups) == 0 {
+		return partitionToolCalls(a.svc.tools, calls)
+	}
+	idx := make(map[string]int, len(calls))
+	for i, c := range calls {
+		idx[c.ID] = i
+	}
+	var batches []toolCallBatch
+	for _, g := range plan.ParallelGroups {
+		if len(g) == 0 {
+			continue
+		}
+		start, ok := idx[g[0]]
+		if !ok {
+			continue // unknown call id: skip defensively
+		}
+		batches = append(batches, toolCallBatch{start: start, end: start + len(g), parallel: len(g) > 1})
+	}
+	return batches
+}
+
+// observeSched feeds one executed tool back into the scheduler's behavior
+// statistics (success = clean execution, not blocked/cancelled).
+func (a *Agent) observeSched(call provider.ToolCall, o toolOutcome) {
+	if a.sched == nil {
+		return
+	}
+	success := o.errMsg == "" && !o.blocked
+	a.sched.Observe(call.Name, success)
 }

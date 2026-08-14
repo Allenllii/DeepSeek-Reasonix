@@ -65,6 +65,7 @@ type Config struct {
 	LSP              LSPConfig           `toml:"lsp"`
 	Bot              BotConfig           `toml:"bot"`
 	Serve            ServeConfig         `toml:"serve"`
+	Semantix         SemantixConfig      `toml:"semantix"`
 	Secrets          SecretsConfig       `toml:"secrets"`
 	Remote           RemoteConfig        `toml:"remote"`
 
@@ -945,6 +946,24 @@ type ServeConfig struct {
 	// rate-limiting and Secure-cookie decisions. When false (default), they
 	// are ignored — an attacker can otherwise forge them.
 	BehindProxy bool `toml:"behind_proxy"`
+}
+
+// SemantixConfig wires the semantix memory kernel into this agent (U8/H1).
+// Every field is optional: when the kernel binary is unavailable or the
+// subprocess calls time out, the harness degrades silently (fail-open — the
+// cache layer never blocks the agent main loop).
+type SemantixConfig struct {
+	// Enabled mirrors session events to the kernel's session JSONL sink.
+	Enabled bool `toml:"enabled"`
+	// Binary is the kernel CLI path; empty defaults to "semantix" on PATH.
+	Binary string `toml:"binary"`
+	// Inject appends the [semantix-reuse] block to the system prompt region.
+	Inject bool `toml:"inject"`
+	// Budget caps the L2 injection block size in bytes (default 4096).
+	Budget int `toml:"budget"`
+	// SessionsDir is where the session JSONL mirror is written; empty uses
+	// <controller session dir>/sessions.
+	SessionsDir string `toml:"sessions_dir"`
 }
 
 // NetworkConfig controls ordinary outbound HTTP traffic such as model providers,

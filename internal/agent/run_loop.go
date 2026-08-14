@@ -255,6 +255,14 @@ func (a *Agent) beginRunTurn(ctx context.Context, input string) (rawInput string
 			state.seenTodoProgress[sig] = struct{}{}
 		}
 	}
+	// L2 semantic injection (U8): assemble the [semantix-reuse] block for
+	// this turn's task on the first user message and lock it for the whole
+	// turn so the injected prefix stays byte-stable across tool rounds
+	// (DeepSeek prefix-cache friendly). Kernel unavailability degrades to
+	// an empty block — the harness never blocks on the kernel.
+	if a.semantix != nil && a.semantix.Enabled() {
+		state.injectBlock = a.semantix.Inject(ctx, input)
+	}
 	return rawInput, state
 }
 
@@ -631,6 +639,10 @@ func (a *Agent) handleToolRound(ctx context.Context, state *turnRuntime, step in
 		receiptMark = a.task.ledger.Len()
 	}
 	batch := a.executeBatch(ctx, state, calls)
+	if batch.Tier != "" {
+		// P3 observability: surface the scheduler's tier choice per round.
+		a.svc.sink.Emit(event.Event{Kind: event.Notice, Level: event.LevelInfo, Text: "sched tier=" + batch.Tier})
+	}
 	results, images := batch.results, batch.images
 	for i, call := range calls {
 		msg := provider.Message{
