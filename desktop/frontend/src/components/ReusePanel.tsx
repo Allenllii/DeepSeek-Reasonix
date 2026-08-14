@@ -26,31 +26,27 @@ const REUSE_TRANSLATIONS = {
     "reuse.enabled": "Kernel on",
     "reuse.disabled": "Kernel off",
     "reuse.notAvailable": "The semantix kernel is not answering (is `semantix` installed and enabled in reasonix.toml?).",
-    "reuse.error": "Kernel unavailable",
     "reuse.empty": "No reuse data yet. Run a few sessions with the semantix kernel enabled to see hits, savings, and source sessions here.",
     "reuse.query": "Query",
-    "reuse.seedHint": "Hits are matched against the active tab's latest prompt.",
     "reuse.sliceHits": "Slice hits",
     "reuse.sliceHitsHint": "Slices injected from previous sessions",
     "reuse.l3Reuses": "L3 reuses",
     "reuse.l3ReusesHint": "Cached-result reuses across sessions",
     "reuse.injectedTokens": "Injected tokens",
-    "reuse.cacheHitTokens": "Cache-hit tokens",
+    "reuse.injectedTokensHint": "Tokens injected into turns from stored slices",
     "reuse.savings": "Savings",
+    "reuse.savingsHint": "Cost avoided by prefix-cache and cross-session reuse",
     "reuse.savingsRate": "Savings rate",
     "reuse.savingsBarHint": "Share of cost avoided by prefix-cache and cross-session reuse",
-    "reuse.events": "events",
     "reuse.sourceSessions": "Source sessions",
-    "reuse.sourceSessionsHint": "Recent sessions that produced the hits above — click to open",
+    "reuse.sourceSessionsHint": "Sessions that produced the hits above — click to open",
     "reuse.unresolved": "Not available locally",
     "reuse.hits": "Hits",
     "reuse.hitsHint": "Top matches for the current context",
-    "reuse.noHits": "No hits for this query yet.",
     "reuse.zone.hit": "clear hit",
     "reuse.zone.grey": "verify before reuse",
     "reuse.zone.miss": "miss",
     "reuse.from": "from",
-    "reuse.noUsage": "No usage recorded yet.",
     "reuse.hitsCount": "hits",
   },
   zh: {
@@ -60,31 +56,27 @@ const REUSE_TRANSLATIONS = {
     "reuse.enabled": "内核已开启",
     "reuse.disabled": "内核未开启",
     "reuse.notAvailable": "semantix 内核没有响应（reasonix.toml 中是否已启用 [semantix] 且 semantix 已安装？）。",
-    "reuse.error": "内核不可用",
     "reuse.empty": "暂无复用数据。开启 semantix 内核运行几个会话后，这里会显示命中、节省与来源会话。",
     "reuse.query": "查询",
-    "reuse.seedHint": "命中基于当前标签页最近的用户输入进行匹配。",
     "reuse.sliceHits": "命中切片",
     "reuse.sliceHitsHint": "来自历史会话并注入的切片数量",
     "reuse.l3Reuses": "L3 复用",
     "reuse.l3ReusesHint": "跨会话的结果缓存复用次数",
     "reuse.injectedTokens": "注入 Tokens",
-    "reuse.cacheHitTokens": "缓存命中 Tokens",
+    "reuse.injectedTokensHint": "从存储切片注入到各轮次的 Tokens",
     "reuse.savings": "节省成本",
+    "reuse.savingsHint": "前缀缓存与跨会话复用避免的成本",
     "reuse.savingsRate": "节省率",
     "reuse.savingsBarHint": "前缀缓存与跨会话复用避免的成本占比",
-    "reuse.events": "个事件",
     "reuse.sourceSessions": "来源会话",
-    "reuse.sourceSessionsHint": "产生上述命中的最近会话 — 点击打开",
+    "reuse.sourceSessionsHint": "产生上述命中的会话 — 点击打开",
     "reuse.unresolved": "本地不可用",
     "reuse.hits": "命中",
     "reuse.hitsHint": "当前上下文的最佳匹配",
-    "reuse.noHits": "该查询暂无命中。",
     "reuse.zone.hit": "清晰命中",
     "reuse.zone.grey": "复用前请验证",
     "reuse.zone.miss": "未命中",
     "reuse.from": "来自",
-    "reuse.noUsage": "暂无用量记录。",
     "reuse.hitsCount": "次命中",
   },
   "zh-TW": {
@@ -94,31 +86,27 @@ const REUSE_TRANSLATIONS = {
     "reuse.enabled": "核心已開啟",
     "reuse.disabled": "核心未開啟",
     "reuse.notAvailable": "semantix 核心沒有回應（reasonix.toml 中是否已啟用 [semantix] 且 semantix 已安裝？）。",
-    "reuse.error": "核心不可用",
     "reuse.empty": "暫無重用資料。啟用 semantix 核心執行幾個工作階段後，這裡會顯示命中、節省與來源工作階段。",
     "reuse.query": "查詢",
-    "reuse.seedHint": "命中會對應目前索引標籤最近的使用者輸入進行比對。",
     "reuse.sliceHits": "命中切片",
     "reuse.sliceHitsHint": "來自歷史工作階段並注入的切片數量",
     "reuse.l3Reuses": "L3 重用",
     "reuse.l3ReusesHint": "跨工作階段的結果快取重用次數",
     "reuse.injectedTokens": "注入 Tokens",
-    "reuse.cacheHitTokens": "快取命中 Tokens",
+    "reuse.injectedTokensHint": "從儲存切片注入到各輪次的 Tokens",
     "reuse.savings": "節省成本",
+    "reuse.savingsHint": "前綴快取與跨工作階段重用避免的成本",
     "reuse.savingsRate": "節省率",
     "reuse.savingsBarHint": "前綴快取與跨工作階段重用避免的成本佔比",
-    "reuse.events": "個事件",
     "reuse.sourceSessions": "來源工作階段",
-    "reuse.sourceSessionsHint": "產生上述命中的最近工作階段 — 點擊開啟",
+    "reuse.sourceSessionsHint": "產生上述命中的工作階段 — 點擊開啟",
     "reuse.unresolved": "本機不可用",
     "reuse.hits": "命中",
     "reuse.hitsHint": "目前上下文的最佳比對",
-    "reuse.noHits": "此查詢暫無命中。",
     "reuse.zone.hit": "清晰命中",
     "reuse.zone.grey": "重用前請驗證",
     "reuse.zone.miss": "未命中",
     "reuse.from": "來自",
-    "reuse.noUsage": "暫無用量記錄。",
     "reuse.hitsCount": "次命中",
   },
 } as const;
@@ -190,7 +178,7 @@ export function ReusePanel({
         </button>
       </div>
 
-      {loading && !view && <div className="usage-stats__loading">{t("reuse.query")}…</div>}
+      {loading && !view && <div className="reuse-panel__loading">{t("reuse.query")}…</div>}
 
       {view && !view.available && (
         <div className="provider-fetch-banner provider-fetch-banner--warn">
@@ -216,16 +204,16 @@ export function ReusePanel({
 
 function StatCards({ view, t }: { view: SemantixReuseView; t: ReuseTranslator }) {
   const u = view.usage;
-  const cards: Array<{ icon: typeof Layers; label: string; value: string; hint?: string; dash?: boolean }> = [
-    { icon: PackageOpen, label: t("reuse.sliceHits"), value: String(u.slice_hits), hint: t("reuse.sliceHitsHint") },
-    { icon: Layers, label: t("reuse.l3Reuses"), value: String(u.l3_reuses), hint: t("reuse.l3ReusesHint") },
-    { icon: Sparkles, label: t("reuse.injectedTokens"), value: compactCount(u.injected_tokens), hint: t("reuse.injectedTokens") },
-    { icon: Coins, label: t("reuse.savings"), value: formatMoneyAmount(String(u.savings_usd), "USD"), hint: t("reuse.savings") },
+  const cards: Array<{ id: string; icon: typeof Layers; label: string; value: string; hint: string }> = [
+    { id: "slice-hits", icon: PackageOpen, label: t("reuse.sliceHits"), value: String(u.slice_hits), hint: t("reuse.sliceHitsHint") },
+    { id: "l3-reuses", icon: Layers, label: t("reuse.l3Reuses"), value: String(u.l3_reuses), hint: t("reuse.l3ReusesHint") },
+    { id: "injected-tokens", icon: Sparkles, label: t("reuse.injectedTokens"), value: compactCount(u.injected_tokens), hint: t("reuse.injectedTokensHint") },
+    { id: "savings", icon: Coins, label: t("reuse.savings"), value: formatMoneyAmount(String(u.savings_usd), "USD"), hint: t("reuse.savingsHint") },
   ];
   return (
     <div className="reuse-panel__cards">
       {cards.map((c) => (
-        <div className="reuse-panel__card" key={c.label} title={c.hint}>
+        <div className="reuse-panel__card" key={c.id} title={c.hint}>
           <div className="reuse-panel__card-head">
             <c.icon className="reuse-panel__card-icon" size={14} strokeWidth={2} aria-hidden="true" />
             <span className="reuse-panel__card-label">{c.label}</span>
@@ -241,7 +229,9 @@ function StatCards({ view, t }: { view: SemantixReuseView; t: ReuseTranslator })
 
 // SavingsBar renders the savings rate as a horizontal bar: the filled share
 // is the rate (0..1), the label carries the exact percentage. All colours
-// come from theme tokens so theme packs adapt automatically.
+// come from theme tokens so theme packs adapt automatically. The bar is a
+// progressbar for assistive tech: the exact percentage is announced and the
+// fill itself is hidden from the accessibility tree.
 function SavingsBar({ rate, t }: { rate: number; t: ReuseTranslator }) {
   const pct = Math.round(rate * 1000) / 10;
   return (
@@ -250,10 +240,18 @@ function SavingsBar({ rate, t }: { rate: number; t: ReuseTranslator }) {
         <h3 className="reuse-panel__section-title">{t("reuse.savingsRate")}</h3>
         <span className="reuse-panel__section-value">{pct}%</span>
       </div>
-      <div className="reuse-panel__bar" role="img" aria-label={`${t("reuse.savingsRate")}: ${pct}%`} title={t("reuse.savingsBarHint")}>
-        <div className="reuse-panel__bar-fill" style={{ width: `${Math.round(rate * 100)}%` }} />
+      <div
+        className="reuse-panel__bar"
+        role="progressbar"
+        aria-label={t("reuse.savingsRate")}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct}
+        title={t("reuse.savingsBarHint")}
+      >
+        <div className="reuse-panel__bar-fill" style={{ width: `${Math.round(rate * 100)}%` }} aria-hidden="true" />
       </div>
-      <div className="reuse-panel__bar-scale">
+      <div className="reuse-panel__bar-scale" aria-hidden="true">
         <span>0%</span>
         <span>50%</span>
         <span>100%</span>
@@ -281,7 +279,7 @@ function SourceSessions({ sources, t, onOpenTopic }: { sources: ReuseSourceSessi
               <span className="reuse-panel__session-id" title={s.sessionId}>{s.sessionId}</span>
               <span className="reuse-panel__session-meta">
                 {s.hits} {t("reuse.hitsCount")}
-                {s.bestZone && <span className="reuse-panel__session-zone">{t(`reuse.zone.${s.bestZone as "hit" | "grey" | "miss"}`)}</span>}
+                {s.bestZone && <span className="reuse-panel__session-zone">{t(`reuse.zone.${zoneClass(s.bestZone)}`)}</span>}
               </span>
             </>
           );

@@ -2561,6 +2561,7 @@ export const zh: Record<DictKey, string> = {
   "settings.pageDesc.skills": "浏览、启用和管理智能体技能与来源。",
   "settings.pageDesc.plugins": "安装和管理插件包，用统一单元提供技能、hooks 与 MCP 服务器。",
   "settings.pageDesc.memory": "管理 Reasonix 会长期参考的偏好、项目约定和指令文件。",
+  "settings.pageDesc.reuse": "查看 semantix 内核如何复用历史会话的切片——命中、节省成本及其来源会话。",
   "settings.pageDesc.hooks": "配置围绕对话、工具调用、压缩和会话生命周期执行的 shell hooks。",
   "settings.pageDesc.shortcuts": "自定义键盘快捷键，并让帮助表保持同步。",
   "settings.pageDesc.network": "代理与网络配置。",

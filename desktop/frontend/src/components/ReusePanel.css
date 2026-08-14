@@ -74,9 +74,20 @@
   cursor: pointer;
 }
 
+.reuse-panel__loading {
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--fg-faint);
+  font-size: 13px;
+}
+
 .reuse-panel__refresh:disabled {
   opacity: 0.6;
   cursor: default;
+}
+
+.reuse-panel__refresh:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
 }
 
 .reuse-panel__banner-label {

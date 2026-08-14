@@ -1721,6 +1721,7 @@ export const zhTW: Record<DictKey, string> = {
   "settings.pageDesc.skills": "瀏覽、啟用和管理智慧體技能與來源。",
   "settings.pageDesc.plugins": "安裝和管理插件包，用統一單元提供技能、hooks 與 MCP 伺服器。",
   "settings.pageDesc.memory": "管理 Reasonix 會長期參考的偏好、專案約定和指令檔案。",
+  "settings.pageDesc.reuse": "查看 semantix 核心如何重用歷史工作階段的切片——命中、節省成本及其來源工作階段。",
   "settings.pageDesc.network": "代理與網路設定。",
   "settings.pageDesc.permissions": "寫操作模式與細粒度工具權限規則。",
   "settings.pageDesc.sandbox": "Bash 沙箱、網路出口與工作區根目錄。",

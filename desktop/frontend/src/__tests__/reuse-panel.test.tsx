@@ -75,7 +75,13 @@ const realView: SemantixReuseView = {
 
 let currentView: SemantixReuseView = realView;
 let openCalls: Array<{ scope: string; workspaceRoot: string; topicId: string; sessionPath?: string }> = [];
-const semantixReuse = (_req: SemantixReuseRequest): Promise<SemantixReuseView> => Promise.resolve(currentView);
+// Deferred control: when `deferred` is set, the next call stays pending until
+// the returned resolver fires — used to pin the loading/refresh state.
+let deferred: { resolve: (v: SemantixReuseView) => void; reject: (e: Error) => void } | null = null;
+const semantixReuse = (_req: SemantixReuseRequest): Promise<SemantixReuseView> => {
+  if (deferred) return new Promise((resolve, reject) => { deferred = { resolve, reject }; });
+  return Promise.resolve(currentView);
+};
 (window as unknown as { go: unknown }).go = { main: { App: { SemantixReuse: semantixReuse } } };
 
 const [{ LocaleProvider }, { ReusePanel }] = await Promise.all([
@@ -99,19 +105,25 @@ function mountPanel(withOpenTopic: boolean) {
   );
   return { host, r, render, unmount: () => { r.unmount(); host.remove(); } };
 }
-
 // ── real data view ─────────────────────────────────────────────────────────
 let mounted = mountPanel(true);
 await act(async () => {
   mounted.render();
   await new Promise((resolve) => setTimeout(resolve, 0));
 });
-ok(rootEl.textContent?.includes("7") === true && rootEl.textContent?.includes("Slice hits") === true, "slice-hit counter renders");
-ok(rootEl.textContent?.includes("L3 reuses") === true && rootEl.textContent?.includes("2") === true, "L3 reuse counter renders");
-ok(rootEl.textContent?.includes("Savings") === true && rootEl.textContent?.includes("0.86") === true, "savings value renders");
+
+// Card values are asserted against the value element so "7" cannot be
+// satisfied by a coincidental substring elsewhere in the page.
+const cardValues = () => [...rootEl.querySelectorAll(".reuse-panel__card-value")].map((el) => el.textContent ?? "");
+ok(cardValues().includes("7") === true && cardValues().includes("2") === true, "slice-hit and L3 reuse counters render");
+ok(cardValues().includes("9.0k") === true, "injected tokens render compacted");
+ok(cardValues().some((v) => v.includes("0.86")) === true, "savings value renders");
+ok(rootEl.textContent?.includes("Savings") === true, "savings card label renders");
 ok(rootEl.textContent?.includes("67.2%") === true, "savings rate renders as a percentage");
+const bar = rootEl.querySelector<HTMLElement>(".reuse-panel__bar");
 const barFill = rootEl.querySelector<HTMLElement>(".reuse-panel__bar-fill");
 ok(barFill?.style.width === "67%", "savings bar width matches the savings rate");
+ok(bar?.getAttribute("role") === "progressbar" && bar?.getAttribute("aria-valuenow") === "67.2", "savings bar is a progressbar with the exact rate announced");
 ok(rootEl.textContent?.includes("Source sessions") === true, "source session section renders");
 ok(rootEl.querySelectorAll(".reuse-panel__session").length === 2, "two source sessions render");
 const firstSessionButton = rootEl.querySelector<HTMLButtonElement>(".reuse-panel__session-row");
@@ -175,6 +187,61 @@ await act(async () => {
 });
 ok(rootEl.querySelector(".reuse-panel__gate--off") !== null && rootEl.textContent?.includes("Kernel off") === true, "a disabled kernel shows the gate-off badge");
 ok(rootEl.querySelectorAll(".reuse-panel__card").length === 4, "data still renders when the kernel answers despite the gate");
+await act(async () => {
+  mounted.unmount();
+});
+
+// ── refresh keeps the panel pinned while loading, then swaps data ──────────
+currentView = realView;
+mounted = mountPanel(false);
+await act(async () => {
+  mounted.render();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+});
+const refreshButton = rootEl.querySelector<HTMLButtonElement>(".reuse-panel__refresh");
+if (!refreshButton) throw new Error("missing Refresh button");
+// Arm a pending response BEFORE the click: the mock captures the resolver
+// and the load stays in flight until we fire it.
+deferred = { resolve: () => {}, reject: () => {} };
+await act(async () => {
+  refreshButton.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+});
+ok(refreshButton.disabled === true, "refresh is disabled while the next load is in flight");
+ok(rootEl.querySelector(".reuse-panel__card") !== null, "the previous data stays visible while loading");
+currentView = { ...realView, usage: { ...realView.usage, slice_hits: 11 } };
+await act(async () => {
+  deferred?.resolve(currentView);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+});
+ok(cardValues().includes("11") === true && refreshButton.disabled === false, "resolving the refresh swaps in the new data");
+await act(async () => {
+  mounted.unmount();
+});
+
+// ── rejected fetch degrades to the warning state ───────────────────────────
+deferred = null;
+await act(async () => {
+  mounted = mountPanel(false);
+  mounted.render();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+});
+const rejectingButton = rootEl.querySelector<HTMLButtonElement>(".reuse-panel__refresh");
+if (!rejectingButton) throw new Error("missing Refresh button");
+deferred = { resolve: () => {}, reject: () => {} };
+await act(async () => {
+  rejectingButton.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+});
+await act(async () => {
+  deferred?.reject(new Error("kernel exploded"));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+});
+ok(rootEl.querySelector(".provider-fetch-banner--warn") !== null, "a rejected fetch degrades to the warning banner");
+ok(rootEl.querySelectorAll(".reuse-panel__card").length === 0, "a rejected fetch clears the previous data");
+await act(async () => {
+  mounted.unmount();
+});
 
 await act(async () => mounted.unmount());
 dom.window.close();

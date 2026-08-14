@@ -2558,6 +2558,7 @@ export const en = {
   "settings.pageDesc.skills": "Browse, enable, and manage agent skills and skill sources.",
   "settings.pageDesc.plugins": "Install and manage plugin packages that can provide skills, hooks, and MCP servers.",
   "settings.pageDesc.memory": "Manage preferences, project conventions, and instruction files Reasonix keeps referencing.",
+  "settings.pageDesc.reuse": "See how the semantix kernel reuses slices from past sessions — hits, savings, and the source sessions behind them.",
   "settings.pageDesc.hooks": "Configure shell hooks around turns, tool calls, compaction, and session lifecycle.",
   "settings.pageDesc.shortcuts": "Customize keyboard shortcuts and keep the help sheet in sync.",
   "settings.pageDesc.network": "Proxy and network configuration.",
