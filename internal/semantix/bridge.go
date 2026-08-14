@@ -98,7 +98,11 @@ func (b *Bridge) Lookup(ctx context.Context, query string, limit int, scope stri
 		scope = "project"
 	}
 	args := []string{"lookup", "--query", query, "--limit", itoa(limit), "--scope", scope}
-	return execCLI(ctx, b.cfg.Binary, args)
+	out, err := runCLI(ctx, b.cfg.Binary, "", args)
+	if err != nil {
+		return ""
+	}
+	return string(out)
 }
 
 // mirrorSink forwards every event to inner and mirrors the session-relevant
