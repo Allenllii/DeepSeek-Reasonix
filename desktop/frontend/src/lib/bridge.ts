@@ -29,6 +29,8 @@ import type {
   BalanceInfo,
   UsageStatsRange,
   UsageStatsRequest,
+  SemantixReuseRequest,
+  SemantixReuseView,
   BotConnectionDiagnostic,
   BotInstallPollResult,
   BotInstallStartResult,
@@ -335,6 +337,7 @@ export interface AppBindings extends SessionCatalogBindings, HistoryCatalogBindi
   Balance(): Promise<BalanceInfo>;
   BalanceForTab(tabID: string): Promise<BalanceInfo>;
   UsageStats(req: UsageStatsRequest): Promise<UsageStatsRange>;
+  SemantixReuse(req: SemantixReuseRequest): Promise<SemantixReuseView>;
   Jobs(): Promise<JobView[]>;
   ListTasks(): Promise<TaskSnapshot[]>;
   CurrentTaskSessionID(): Promise<string>;
@@ -3420,6 +3423,17 @@ function makeMockApp(): AppBindings {
           // Browser dev mock has no stats files; the panel does not consume
           // provider aggregates, so keep this initial-bundle fallback lean.
           return { from: "", to: "", tokens: 0, requests: 0, turns: 0, cacheHit: 0, cacheMiss: 0, activeDays: 0, topModel: "", daily: [], models: [] } as unknown as UsageStatsRange;
+        },
+        async SemantixReuse() {
+          // Browser dev mock has no semantix kernel; the Reuse panel renders
+          // its soft-degraded empty state instead of fabricating data.
+          return {
+            enabled: false,
+            available: false,
+            usage: { events: 0, tokens_in: 0, tokens_out: 0, cache_hit_tokens: 0, l3_reuses: 0, injected_tokens: 0, slice_hits: 0, cost_paid_usd: 0, cost_no_cache_usd: 0, savings_usd: 0, savings_rate: 0 },
+            hits: [],
+            sources: [],
+          } as SemantixReuseView;
         },
         async Jobs() {
           return []; // browser dev mock has no background jobs

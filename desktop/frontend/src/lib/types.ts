@@ -1504,7 +1504,7 @@ export interface MemoryView {
 }
 
 // SettingsTab is the top-level navigation item in the Settings Centre modal.
-export type SettingsTab = "general" | "models" | "providers" | "bots" | "mcp" | "remote" | "skills" | "subagents" | "plugins" | "memory" | "hooks" | "diagnostics" | "shortcuts" | "permissions" | "sandbox" | "network" | "appearance" | "storage" | "updates";
+export type SettingsTab = "general" | "models" | "providers" | "bots" | "mcp" | "remote" | "skills" | "subagents" | "plugins" | "memory" | "reuse" | "hooks" | "diagnostics" | "shortcuts" | "permissions" | "sandbox" | "network" | "appearance" | "storage" | "updates";
 
 // ── Remote SSH module (mirrors desktop/remote_app.go view structs) ──
 
@@ -1920,6 +1920,68 @@ export interface UsageStatsRange {
   daily: DailyTokenUsage[];
   models: ModelTokenUsage[];
   providers: ProviderTokenUsage[];
+}
+
+// SemantixReuseRequest asks for the reuse panel aggregate. Query "" seeds
+// from the active tab's latest user prompt; scope "" defaults to "project".
+export interface SemantixReuseRequest {
+  query?: string;
+  limit?: number;
+  scope?: string;
+}
+
+// ReuseUsageSummary mirrors the `semantix usage --json` envelope data
+// (U17/U22; slice_hits arrives with U28). Fields use the Go/JSON spellings.
+export interface ReuseUsageSummary {
+  events: number;
+  tokens_in: number;
+  tokens_out: number;
+  cache_hit_tokens: number;
+  l3_reuses: number;
+  injected_tokens: number;
+  slice_hits: number;
+  cost_paid_usd: number;
+  cost_no_cache_usd: number;
+  savings_usd: number;
+  savings_rate: number;
+}
+
+// ReuseLookupHit mirrors one `semantix lookup --json` row (U8/H1 protocol;
+// source_session arrives with U30 and may be empty on older kernels).
+export interface ReuseLookupHit {
+  id: string;
+  type: string;
+  scope: string;
+  score: number;
+  zone: string;
+  source_session: string;
+  content: string;
+}
+
+// ReuseSourceSession is one distinct source session behind the current
+// hits. ResolvedScope/workspaceRoot/sessionPath are only filled when the
+// session exists locally and can be opened on click.
+export interface ReuseSourceSession {
+  sessionId: string;
+  hits: number;
+  bestScore: number;
+  bestZone: string;
+  resolvedScope?: string; // "project" | "global"
+  workspaceRoot?: string;
+  sessionPath?: string;
+}
+
+// SemantixReuseView is the reuse panel aggregate (desktop/reuse_app.go).
+export interface SemantixReuseView {
+  enabled: boolean;
+  available: boolean;
+  binary?: string;
+  query?: string;
+  scope?: string;
+  usage: ReuseUsageSummary;
+  hits: ReuseLookupHit[];
+  sources: ReuseSourceSession[];
+  error?: string;
 }
 
 // JobView is one running background job (desktop/app.go Jobs) for the status bar.
