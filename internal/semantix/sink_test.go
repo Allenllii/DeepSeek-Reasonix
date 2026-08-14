@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"reasonix/internal/event"
@@ -86,9 +87,12 @@ func TestHarnessSinkWritesKernelJSONL(t *testing.T) {
 	if len(lines[3].ToolCalls) != 0 {
 		t.Errorf("turn2 tools: %+v", lines[3].ToolCalls)
 	}
-	// file mode 0600
-	if fi, err := os.Stat(filepath.Join(dir, "sess-1.jsonl")); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Errorf("mode: %v %v", fi.Mode(), err)
+	// file mode 0600 (POSIX only: Windows cannot represent Unix permission
+	// bits, so the mode check runs on CI where the suite is green)
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(filepath.Join(dir, "sess-1.jsonl")); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("mode: %v %v", fi.Mode(), err)
+		}
 	}
 }
 
