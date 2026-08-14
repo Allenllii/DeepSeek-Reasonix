@@ -4595,6 +4595,16 @@ func (m *chatTUI) ingestEvent(e event.Event) {
 		}
 
 	case event.Notice:
+		if e.Code == event.NoticeCodeSemantixReuse {
+			// U33/H4a: the per-turn reuse panel (hit slices + savings +
+			// source sessions) renders as its own green line; an empty or
+			// malformed payload keeps it hidden.
+			m.finalizeStreamed()
+			for _, ln := range reusePanelLines(e.Detail, m.width) {
+				m.commitLine(ln)
+			}
+			break
+		}
 		glyph := "·"
 		if e.Level == event.LevelWarn {
 			glyph = "!"
