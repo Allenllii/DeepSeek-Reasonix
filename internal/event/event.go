@@ -553,6 +553,10 @@ const (
 	NoticeCodeSessionRecoveryDepthCap                           = "session_recovery_depth_cap"
 	NoticeCodeSessionShutdownRecoveryForked                     = "session_shutdown_recovery_forked"
 	NoticeCodeDecisionReceipt, NoticeCodeContextEditingFallback = "decision_receipt", "context_editing_fallback"
+	// NoticeCodeSemantixReuse carries the per-turn semantix reuse panel
+	// (U33/H4a): Detail holds the JSON ReuseSummary (hits / savings_usd /
+	// sources), Text the one-line form for sinks without a panel.
+	NoticeCodeSemantixReuse = "semantix_reuse"
 )
 
 type Event struct {

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"reasonix/internal/completion"
+	"reasonix/internal/semantix"
 	"reasonix/internal/taskpolicy"
 )
 
@@ -35,6 +36,12 @@ type turnRuntime struct {
 	// the injected prefix stays byte-stable (L1 cache friendly). Empty
 	// disables injection for the turn.
 	injectBlock string
+
+	// reuse is this turn's semantix reuse panel data (U33/H4a): hit slices,
+	// incremental cost savings, and top source sessions, gathered on the
+	// first user message. The zero value hides the panel (no hits / kernel
+	// unavailable — zero noise).
+	reuse semantix.ReuseSummary
 
 	// budget is the turn's spend axis: tokens, money, wall clock.
 	budget runBudget
