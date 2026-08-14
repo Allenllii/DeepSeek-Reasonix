@@ -5395,6 +5395,13 @@ export default function App() {
             desktopPlatform={desktopPlatform}
             activeWorkspaceKey={`${activeTab?.id ?? activeTabId ?? ""}\u0000${activeTab?.workspaceRoot ?? activeTab?.cwd ?? state.meta?.cwd ?? ""}`}
             onUseSubagent={prefillSubagentCommand}
+            onOpenTopic={(scope, workspaceRoot, topicId, sessionPath) => {
+              // Source-session jump from the Reuse panel: close settings,
+              // then navigate to the session's transcript.
+              setSettingsFocus(null);
+              setSettingsTarget(null);
+              void handleOpenTopic(scope, workspaceRoot, topicId, sessionPath);
+            }}
             onClose={() => {
               setSettingsFocus(null);
               setSettingsTarget(null);

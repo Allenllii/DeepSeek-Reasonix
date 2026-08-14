@@ -1,0 +1,315 @@
+/* ── Reuse panel (ReusePanel.tsx, U34/H4b) ────────────────────────────────
+   The semantix kernel's cross-session reuse picture. All colours come from
+   theme tokens so stock themes and theme packs adapt automatically; the
+   zone dots use the fixed --chart-1 (hit) / --chart-3 (grey) / muted (miss)
+   series with color-mix toward the background, mirroring the usage stats
+   heatmap palette. */
+
+.reuse-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.reuse-panel__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.reuse-panel__intro {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.reuse-panel__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.reuse-panel__gate {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+
+.reuse-panel__gate--on {
+  color: var(--chart-1);
+  border-color: color-mix(in srgb, var(--chart-1) 40%, var(--border));
+  background: color-mix(in srgb, var(--chart-1) 10%, var(--bg-elev));
+}
+
+.reuse-panel__gate--off {
+  color: var(--fg-faint);
+}
+
+.reuse-panel__subtitle {
+  font-size: 12px;
+  color: var(--fg-faint);
+}
+
+.reuse-panel__refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-soft);
+  color: var(--fg);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.reuse-panel__refresh:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.reuse-panel__banner-label {
+  font-weight: 500;
+}
+
+.reuse-panel__banner-detail {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  opacity: 0.85;
+  word-break: break-all;
+}
+
+.reuse-panel__empty {
+  padding: 28px 16px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  text-align: center;
+  color: var(--fg-faint);
+  font-size: 13px;
+}
+
+.reuse-panel__cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+}
+
+.reuse-panel__card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elev);
+}
+
+.reuse-panel__card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.reuse-panel__card-icon {
+  color: var(--fg-faint);
+}
+
+.reuse-panel__card-label {
+  font-size: 12px;
+  color: var(--fg-faint);
+}
+
+.reuse-panel__card-value {
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.reuse-panel__section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.reuse-panel__section-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.reuse-panel__section-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.reuse-panel__section-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.reuse-panel__section-note {
+  font-size: 11px;
+  color: var(--fg-faint);
+}
+
+.reuse-panel__bar {
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+}
+
+.reuse-panel__bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 55%, var(--chart-1)));
+  transition: width 0.3s ease;
+}
+
+.reuse-panel__bar-scale {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--fg-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.reuse-panel__sessions,
+.reuse-panel__hits {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.reuse-panel__session-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  color: var(--fg);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.reuse-panel__session-row:hover:not(.reuse-panel__session-row--muted) {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.reuse-panel__session-row--muted {
+  cursor: default;
+}
+
+.reuse-panel__session-row--unresolved {
+  opacity: 0.6;
+}
+
+.reuse-panel__session-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+}
+
+.reuse-panel__session-meta {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  color: var(--fg-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.reuse-panel__session-zone {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+
+.reuse-panel__hit {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  font-size: 12px;
+}
+
+.reuse-panel__hit-score {
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-faint);
+  min-width: 38px;
+}
+
+.reuse-panel__hit-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+}
+
+.reuse-panel__hit-from {
+  margin-left: auto;
+  flex: 0 0 auto;
+  color: var(--fg-faint);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 40%;
+}
+
+.reuse-panel__zone {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.reuse-panel__zone--hit {
+  background: var(--chart-1);
+}
+
+.reuse-panel__zone--grey {
+  background: color-mix(in srgb, var(--chart-3) 75%, var(--bg-elev));
+}
+
+.reuse-panel__zone--miss {
+  background: var(--border);
+}
+
+.reuse-panel__foot {
+  font-size: 11px;
+  color: var(--fg-faint);
+  word-break: break-all;
+}

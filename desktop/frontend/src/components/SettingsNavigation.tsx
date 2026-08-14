@@ -7,6 +7,7 @@ import {
   Database,
   HardDrive,
   Keyboard,
+  Layers,
   LockKeyhole,
   Network,
   Package,
@@ -26,7 +27,7 @@ import { useT, type DictKey } from "../lib/i18n";
 import type { SettingsTab } from "../lib/types";
 
 export const SETTINGS_NAV_TABS: SettingsTab[] = [
-  "general", "models", "bots", "mcp", "remote", "skills", "subagents", "plugins", "memory",
+  "general", "models", "bots", "mcp", "remote", "skills", "subagents", "plugins", "memory", "reuse",
   "hooks", "diagnostics", "shortcuts", "permissions", "sandbox", "network", "appearance", "storage", "updates",
 ];
 
@@ -34,7 +35,7 @@ const SETTINGS_TAB_GROUPS: { labelKey: DictKey; tabs: SettingsTab[] }[] = [
   { labelKey: "settings.navGroup.preferences", tabs: ["general", "models", "bots"] },
   { labelKey: "settings.navGroup.connections", tabs: ["mcp", "remote"] },
   { labelKey: "settings.navGroup.capabilities", tabs: ["skills", "subagents", "plugins"] },
-  { labelKey: "settings.navGroup.context", tabs: ["memory"] },
+  { labelKey: "settings.navGroup.context", tabs: ["memory", "reuse"] },
   { labelKey: "settings.navGroup.automation", tabs: ["hooks", "diagnostics", "shortcuts"] },
   { labelKey: "settings.navGroup.security", tabs: ["permissions", "sandbox", "network"] },
   { labelKey: "settings.navGroup.application", tabs: ["appearance", "storage", "updates"] },
@@ -136,6 +137,7 @@ function settingsTabIcon(id: SettingsTab): ReactNode {
     case "subagents": return <Users {...props} />;
     case "plugins": return <Package {...props} />;
     case "memory": return <Database {...props} />;
+    case "reuse": return <Layers {...props} />;
     case "hooks": return <Webhook {...props} />;
     case "diagnostics": return <Activity {...props} />;
     case "shortcuts": return <Keyboard {...props} />;

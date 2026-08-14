@@ -91,6 +91,7 @@ const SubagentsSettingsPage = lazy(() => import("./SubagentsPanel").then((module
 const DiagnosticsSettingsPage = lazy(() => import("./DiagnosticsSettingsPage").then((module) => ({ default: module.DiagnosticsSettingsPage })));
 const StorageSettingsPage = lazy(() => import("./StorageSettingsPage").then((module) => ({ default: module.StorageSettingsPage })));
 const UsageStatsPanel = lazy(() => import("./UsageStatsPanel").then((module) => ({ default: module.UsageStatsPanel })));
+const ReusePanel = lazy(() => import("./ReusePanel").then((module) => ({ default: module.ReusePanel })));
 const QRCodeSVG = lazy(() => import("qrcode.react").then((module) => ({ default: module.QRCodeSVG })));
 
 // SettingsPanel is the desktop settings centre: a modal hosting settings pages and capability management.
@@ -103,6 +104,7 @@ export function SettingsPanel({
   desktopPlatform,
   onUseSubagent,
   activeWorkspaceKey = "",
+  onOpenTopic,
 }: {
   onClose: () => void;
   onChanged: (settings?: SettingsView | null) => void;
@@ -112,6 +114,7 @@ export function SettingsPanel({
   desktopPlatform: DesktopPlatform;
   onUseSubagent: (command: string) => void;
   activeWorkspaceKey?: string;
+  onOpenTopic?: (scope: string, workspaceRoot: string, topicId: string, sessionPath?: string) => void;
 }) {
   const t = useT();
   const [s, setS] = useState<SettingsView | null>(null);
@@ -351,6 +354,7 @@ export function SettingsPanel({
                 }} /></Suspense></SettingsPageShell>}
                 {tab === "plugins" && <SettingsPageShell key={tab} s={s} tab={tab} busy={false} apply={apply}><Suspense fallback={lazySettingsPageFallback}><PluginsSettingsPage /></Suspense></SettingsPageShell>}
                 {tab === "memory" && <SettingsPageShell key={tab} s={s} tab={tab} busy={false} apply={apply}><Suspense fallback={lazySettingsPageFallback}><MemorySettingsPage /></Suspense></SettingsPageShell>}
+                {tab === "reuse" && <SettingsPageShell key={tab} s={s} tab={tab} busy={false} apply={apply}><Suspense fallback={lazySettingsPageFallback}><ReusePanel onOpenTopic={onOpenTopic} /></Suspense></SettingsPageShell>}
                 {tab === "hooks" && <SettingsPageShell key={tab} s={s} tab={tab} busy={false} apply={apply}><HooksSection onChanged={onChanged} /></SettingsPageShell>}
                 {tab === "diagnostics" && <SettingsPageShell key={tab} s={s} tab={tab} busy={false} apply={apply}><Suspense fallback={lazySettingsPageFallback}><DiagnosticsSettingsPage onNavigate={setTab} /></Suspense></SettingsPageShell>}
                 {tab === "shortcuts" && <SettingsPageShell key={tab} s={s} tab={tab} busy={false} apply={apply}><ShortcutsSection /></SettingsPageShell>}
@@ -464,6 +468,7 @@ function settingsPageKind(tab: SettingsTab): "form" | "manager" {
     case "subagents":
     case "plugins":
     case "memory":
+    case "reuse":
     case "appearance":
       return "manager";
     default:
@@ -554,6 +559,7 @@ function settingsTabPageTitle(id: SettingsTab, t: ReturnType<typeof useT>): stri
     case "skills": return t("settings.tab.skills");
     case "plugins": return t("settings.tab.plugins");
     case "memory": return t("settings.tab.memory");
+    case "reuse": return t("settings.tab.reuse");
     case "diagnostics": return t("settings.tab.diagnostics");
     case "shortcuts": return t("settings.tab.shortcuts");
     default: return settingsTabLabel(id, t);
@@ -593,6 +599,8 @@ function settingsTabLabel(id: SettingsTab, t: ReturnType<typeof useT>): string {
       return t("settings.tab.plugins");
     case "memory":
       return t("settings.tab.memory");
+    case "reuse":
+      return t("settings.tab.reuse");
     case "hooks":
       return t("settings.tab.hooks");
     case "diagnostics":
@@ -634,6 +642,8 @@ function settingsTabMeta(id: SettingsTab, s: SettingsView, t: ReturnType<typeof 
       return t("settings.tabSub.plugins");
     case "memory":
       return t("settings.tabSub.memory");
+    case "reuse":
+      return t("settings.tabSub.reuse");
     case "hooks":
       return t("settings.tabSub.hooks");
     case "diagnostics":
