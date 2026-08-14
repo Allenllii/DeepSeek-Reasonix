@@ -58,6 +58,7 @@ import (
 	"reasonix/internal/recovery"
 	"reasonix/internal/sandbox"
 	"reasonix/internal/secrets"
+	"reasonix/internal/semantix"
 	"reasonix/internal/sessiontemp"
 	"reasonix/internal/skill"
 	"reasonix/internal/stats"
@@ -288,6 +289,20 @@ func build(ctx context.Context, opts Options) (*BuildResult, error) {
 	// executor's per-chunk Text/Reasoning stream uncoalesced.
 	sink = control.NewGoalUsageTee(event.Coalesce(sink, event.DefaultStreamDeltaWindow))
 
+	// Semantix memory kernel wiring (U8/H1): build the optional bridge and
+	// mirror every event into the kernel session JSONL. When [semantix] is
+	// not enabled the bridge returns the sink unchanged (zero overhead on
+	// the hot path); a broken kernel degrades fail-open, never blocking the
+	// main loop.
+	semantixBridge := semantix.NewBridge(semantix.Config{
+		Enabled:     cfg.Semantix.Enabled,
+		Binary:      cfg.Semantix.Binary,
+		Inject:      cfg.Semantix.Inject,
+		Budget:      cfg.Semantix.Budget,
+		SessionsDir: cfg.Semantix.SessionsDir,
+	})
+	sink = semantixBridge.Sink(sink)
+	defer semantixBridge.Close()
 	// Extension preflight (stages 5b/7): start the installed, enabled v2 runtime
 	// packages ONCE, here, before model resolution, so plugin-namespaced refs
 	// (plugin/<plugin>/<provider>/<model>) resolve on the very first boot and the
@@ -1697,6 +1712,7 @@ func build(ctx context.Context, opts Options) (*BuildResult, error) {
 		SubagentDepth:                0,
 		MaxSubagentDepth:             maxSubagentDepth,
 		MissingReasoningWarnStateDir: config.MissingReasoningWarnStateDir(),
+		Semantix:                     semantixBridge,
 	}, sink)
 
 	var runner agent.Runner = executor
@@ -1913,6 +1929,7 @@ func build(ctx context.Context, opts Options) (*BuildResult, error) {
 		}
 	}
 	ctrl := control.New(ctrlOpts)
+	semantixBridge.SetLabel(ctrl.Label())
 	// Publish the controller to the extension UI hub's indirection: from here
 	// on, host/ui/* publishes ride ctrl.EmitExtensionEvent and blocking prompts
 	// ride ctrl.Ask, exactly as if the hub had been built after control.New.

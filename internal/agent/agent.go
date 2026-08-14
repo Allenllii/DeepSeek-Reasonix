@@ -30,6 +30,7 @@ import (
 	"reasonix/internal/planmode"
 	"reasonix/internal/provider"
 	"reasonix/internal/sandbox"
+	"reasonix/internal/semantix"
 	"reasonix/internal/shellparse"
 	"reasonix/internal/taskpolicy"
 	"reasonix/internal/tool"
@@ -307,6 +308,15 @@ type Agent struct {
 	// agents. Unlike planMode it is not a collaboration toggle: it remains on
 	// for the agent's lifetime and validates proxy calls after resolution.
 	readOnlyExecution bool
+
+	// semantix is the optional kernel bridge (nil = kernel disabled).
+	semantix *semantix.Bridge
+	// sched is the fork-side rule scheduler (P3 MVP); always present.
+	sched *semantix.Scheduler
+	// prefetchedInject caches a warmed [semantix-reuse] block assembled
+	// during LLM wait time (N12); used as a fallback when the turn's
+	// synchronous injection produced nothing.
+	prefetchedInject atomic.Pointer[string]
 
 	// mutationDependencyBarrier records the first durable-state write that
 	// failed or was blocked in the current provider tool batch. executeOne
@@ -875,6 +885,10 @@ type Options struct {
 	// provider instance. It is attached to emitted Usage events so downstream
 	// usage accounting can attribute tokens to the exact model.
 	ModelRef string
+
+	// Semantix is the optional kernel bridge (U8/H1). Nil disables the
+	// kernel wiring entirely (fail-open).
+	Semantix *semantix.Bridge
 	// RequireVisibleFinal makes internal callers reject reasoning-only responses.
 	RequireVisibleFinal bool
 	// Gate is the per-call permission gate. nil disables gating.
@@ -1094,6 +1108,8 @@ func New(prov provider.Provider, tools *tool.Registry, session *Session, opts Op
 			recentKeep:         opts.RecentKeep,
 			archiveDir:         opts.ArchiveDir,
 		},
+		semantix: opts.Semantix,
+		sched:    semantix.NewScheduler(semantix.SchedConfig{}),
 		sess: sessionRuntime{
 			conversation: session,
 			path:         strings.TrimSpace(opts.SessionPath),
@@ -1778,6 +1794,14 @@ func (a *Agent) streamWithFrozen(ctx context.Context, turn int, sink event.Sink,
 	ch, err := a.streamProviderRequest(ctx, req)
 	if err != nil {
 		return streamedTurn{usage: provider.UsageWithRequestAttemptCount(ctx, nil), err: err}
+	}
+
+	// N12 speculative prefetch: while the LLM streams, warm the next
+	// injection block in the background so a timed-out or missing
+	// synchronous injection still gets a second chance without ever
+	// blocking the loop (fail-open).
+	if a.semantix != nil && a.semantix.InjectEnabled() {
+		a.startInjectWarm(ctx)
 	}
 
 	// A PostLLMCall hook rewrites the whole reasoning block, so when one is wired
@@ -2858,4 +2882,24 @@ func finishReasonMessage(u *provider.Usage) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// startInjectWarm prefetches the [semantix-reuse] block for the current
+// turn during LLM wait time (N12). The result is stored atomically and
+// consumed by buildSamplingRequest as a fallback when the synchronous
+// injection in beginRunTurn produced nothing (kernel timeout, cold cache).
+// The background goroutine never blocks the main loop.
+func (a *Agent) startInjectWarm(ctx context.Context) {
+	input := a.turn.input
+	if input == "" {
+		return
+	}
+	go func() {
+		// Detach from the stream context so cancellation of the current
+		// request does not cancel the warm-up; Inject applies its own 3s cap.
+		warmCtx := context.WithoutCancel(ctx)
+		if block := a.semantix.Inject(warmCtx, input); block != "" {
+			a.prefetchedInject.Store(&block)
+		}
+	}()
 }
