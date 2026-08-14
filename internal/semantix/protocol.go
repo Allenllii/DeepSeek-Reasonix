@@ -37,25 +37,25 @@ type envelope struct {
 }
 
 type envelopeError struct {
-	Code int    `json:"code"`
-	Text string `json:"text"`
+	Code    int    `json:"code"`
+	Message string `json:"message"`
 }
 
 // UsageSummary is the aggregated reuse/cost summary of `semantix usage
 // --json` (U17/U22; U28 adds slice_hits). Field names mirror the JSON
 // contract so the summary can be forwarded verbatim to a renderer.
 type UsageSummary struct {
-	Events          int     `json:"events"`
-	TokensIn        int64   `json:"tokens_in"`
-	TokensOut       int64   `json:"tokens_out"`
-	CacheHitTokens  int64   `json:"cache_hit_tokens"`
-	L3Reuses        int     `json:"l3_reuses"`
-	InjectedTokens  int64   `json:"injected_tokens"`
-	SliceHits       int     `json:"slice_hits"`
-	CostPaidUSD     float64 `json:"cost_paid_usd"`
-	CostNoCacheUSD  float64 `json:"cost_no_cache_usd"`
-	SavingsUSD      float64 `json:"savings_usd"`
-	SavingsRate     float64 `json:"savings_rate"`
+	Events         int     `json:"events"`
+	TokensIn       int64   `json:"tokens_in"`
+	TokensOut      int64   `json:"tokens_out"`
+	CacheHitTokens int64   `json:"cache_hit_tokens"`
+	L3Reuses       int     `json:"l3_reuses"`
+	InjectedTokens int64   `json:"injected_tokens"`
+	SliceHits      int     `json:"slice_hits"`
+	CostPaidUSD    float64 `json:"cost_paid_usd"`
+	CostNoCacheUSD float64 `json:"cost_no_cache_usd"`
+	SavingsUSD     float64 `json:"savings_usd"`
+	SavingsRate    float64 `json:"savings_rate"`
 }
 
 // LookupHit is one row of the `semantix lookup --json` data array (U8/H1
@@ -83,6 +83,12 @@ func Usage(ctx context.Context, binary, dir, dbPath string) (UsageSummary, error
 	}
 	out, err := runCLI(ctx, binary, dir, args)
 	if err != nil {
+		// The CLI writes the §4.2 failure envelope to stdout even on
+		// non-zero exits (usage-class errors); surface its message when
+		// present instead of the bare exit status.
+		if msg := envelopeMessage(out); msg != "" {
+			return UsageSummary{}, fmt.Errorf("%w: usage: %s", ErrUnavailable, msg)
+		}
 		return UsageSummary{}, err
 	}
 	var env envelope
@@ -119,6 +125,9 @@ func Lookup(ctx context.Context, binary, dir, query string, limit int, scope str
 	args := []string{"lookup", "--query", query, "--limit", itoa(limit), "--scope", scope, "--json"}
 	out, err := runCLI(ctx, binary, dir, args)
 	if err != nil {
+		if msg := envelopeMessage(out); msg != "" {
+			return nil, fmt.Errorf("%w: lookup: %s", ErrUnavailable, msg)
+		}
 		return nil, err
 	}
 	var env envelope
@@ -135,18 +144,52 @@ func Lookup(ctx context.Context, binary, dir, query string, limit int, scope str
 	return hits, nil
 }
 
+// Version probes `semantix version --json` and reports whether the kernel
+// binary answers at all. It is the availability check for paths where no
+// data file exists yet (e.g. a fresh project without a usage log).
+func Version(ctx context.Context, binary, dir string) error {
+	out, err := runCLI(ctx, binary, dir, []string{"version", "--json"})
+	if err != nil {
+		if msg := envelopeMessage(out); msg != "" {
+			return fmt.Errorf("%w: version: %s", ErrUnavailable, msg)
+		}
+		return err
+	}
+	var env envelope
+	if err := json.Unmarshal(out, &env); err != nil {
+		return fmt.Errorf("%w: version envelope: %v", ErrUnavailable, err)
+	}
+	if !env.OK || env.Command != "version" {
+		return fmt.Errorf("%w: version: %s", ErrUnavailable, envelopeText(env))
+	}
+	return nil
+}
+
 // envelopeText returns a human-readable failure reason from an envelope,
 // preferring the CLI's error payload.
 func envelopeText(env envelope) string {
-	if env.Error != nil && env.Error.Text != "" {
-		return env.Error.Text
+	if env.Error != nil && env.Error.Message != "" {
+		return env.Error.Message
 	}
 	return "envelope not ok"
 }
 
+// envelopeMessage is a best-effort extractor of the CLI's §4.2 failure
+// message from an invocation that exited non-zero (the CLI writes the
+// envelope to stdout before exiting). Returns "" when the output is not an
+// envelope (runtime errors print to stderr instead).
+func envelopeMessage(out []byte) string {
+	var env envelope
+	if err := json.Unmarshal(out, &env); err != nil {
+		return ""
+	}
+	return envelopeText(env)
+}
+
 // runCLI executes one kernel CLI invocation with a 3s safety cap and returns
-// its stdout, or ErrUnavailable on any failure. dir sets the child's working
-// directory ("" inherits the process cwd).
+// its output (stdout; on failure the merged output so the failure envelope,
+// if any, survives), or ErrUnavailable on any failure. dir sets the child's
+// working directory ("" inherits the process cwd).
 func runCLI(ctx context.Context, binary, dir string, args []string) ([]byte, error) {
 	if binary == "" {
 		binary = "semantix"
@@ -155,9 +198,9 @@ func runCLI(ctx context.Context, binary, dir string, args []string) ([]byte, err
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Dir = dir
-	out, err := cmd.Output()
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return out, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	return out, nil
 }

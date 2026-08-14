@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -71,11 +72,17 @@ type SemantixReuseView struct {
 
 // SemantixReuse aggregates the kernel reuse picture for the Reuse panel.
 // It is a pure read: it never blocks on or mutates any active controller.
+// The returned view always carries non-nil Hits/Sources so the JSON contract
+// is "[]", never "null", on every empty/degraded path.
 func (a *App) SemantixReuse(req SemantixReuseRequest) SemantixReuseView {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
-	view := SemantixReuseView{Scope: strings.TrimSpace(req.Scope)}
+	view := SemantixReuseView{
+		Scope:   strings.TrimSpace(req.Scope),
+		Hits:    []semantix.LookupHit{},
+		Sources: []SemantixReuseSource{},
+	}
 	if view.Scope == "" {
 		view.Scope = "project"
 	}
@@ -118,12 +125,23 @@ func (a *App) SemantixReuse(req SemantixReuseRequest) SemantixReuseView {
 	if dir != "" {
 		usageDB = filepath.Join(dir, ".semantix", "usage.jsonl")
 	}
-	sum, err := semantix.Usage(ctx, cfg.Binary, dir, usageDB)
-	if err != nil {
-		view.Error = err.Error()
+
+	// Availability is "the kernel binary answers", probed independently of
+	// any data file: a fresh project without a usage log must render the
+	// empty state, not a "kernel broken" banner (the log only appears once
+	// a gateway or CLI records events). The summary is read only when the
+	// log actually exists.
+	if verr := semantix.Version(ctx, cfg.Binary, dir); verr != nil {
+		view.Error = verr.Error()
 	} else {
 		view.Available = true
-		view.Usage = sum
+		if usageDB != "" {
+			if fi, statErr := os.Stat(usageDB); statErr == nil && !fi.IsDir() {
+				if sum, usageErr := semantix.Usage(ctx, cfg.Binary, dir, usageDB); usageErr == nil {
+					view.Usage = sum
+				}
+			}
+		}
 	}
 
 	if view.Query != "" {
@@ -143,14 +161,21 @@ func (a *App) SemantixReuse(req SemantixReuseRequest) SemantixReuseView {
 // lastUserPromptForTab returns the newest user prompt of the tab's session
 // (or "" when the session has no prompts yet / cannot be read). It reuses
 // the prompt-history tape so the seed query matches what ↑-recall shows.
+// The tape is guarded by promptHistoryMu (the same lock every prompt-history
+// accessor holds) — the tab map lock only snapshots the tab fields.
 func (a *App) lastUserPromptForTab(tab *WorkspaceTab) string {
 	a.mu.RLock()
-	tape, err := a.promptHistoryTapeForLocked(tabSessionDir(tab), tab.SessionPath)
+	dir, sessionPath := tabSessionDir(tab), tab.SessionPath
 	a.mu.RUnlock()
+
+	a.promptHistoryMu.Lock()
+	tape, err := a.promptHistoryTapeForLocked(dir, sessionPath)
 	if err != nil {
+		a.promptHistoryMu.Unlock()
 		return ""
 	}
 	res := tape.readOlder("", 1)
+	a.promptHistoryMu.Unlock()
 	if len(res.Entries) == 0 {
 		return ""
 	}
@@ -258,12 +283,18 @@ func (a *App) sessionDirWorkspaceRoot(dir string) string {
 	return ""
 }
 
-// sameAbsPath reports whether two paths refer to the same directory.
+// sameAbsPath reports whether two paths refer to the same directory. Path
+// comparison folds case on Windows (drive-letter case and Explorer renames
+// vary while the folder is the same), mirroring config.WorkspaceSlug.
 func sameAbsPath(a, b string) bool {
 	aa, errA := filepath.Abs(a)
 	bb, errB := filepath.Abs(b)
 	if errA != nil || errB != nil {
 		return a == b
 	}
-	return filepath.Clean(aa) == filepath.Clean(bb)
+	aa, bb = filepath.Clean(aa), filepath.Clean(bb)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(aa, bb)
+	}
+	return aa == bb
 }

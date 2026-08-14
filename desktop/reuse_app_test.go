@@ -11,16 +11,19 @@ import (
 	"reasonix/internal/semantix"
 )
 
-// fakeSemantixCLI writes a tiny `semantix` stand-in that answers the `usage`
-// and `lookup` subcommands with the given stdout fixtures (per platform, so
-// the real exec path is exercised without the kernel binary installed).
+// fakeSemantixCLI writes a tiny `semantix` stand-in that answers the
+// `version`, `usage`, and `lookup` subcommands with the given stdout
+// fixtures (per platform, so the real exec path is exercised without the
+// kernel binary installed).
 func fakeSemantixCLI(t *testing.T, dir string, outputs map[string]string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		path := filepath.Join(dir, "semantix.cmd")
 		var sb strings.Builder
 		sb.WriteString("@echo off\r\n")
-		sb.WriteString(`if "%1"=="usage" (` + "\r\n")
+		sb.WriteString(`if "%1"=="version" (` + "\r\n")
+		appendEchoLinesWindows(&sb, outputs["version"])
+		sb.WriteString(") else if \"%1\"==\"usage\" (\r\n")
 		appendEchoLinesWindows(&sb, outputs["usage"])
 		sb.WriteString(") else (\r\n")
 		appendEchoLinesWindows(&sb, outputs["lookup"])
@@ -33,7 +36,9 @@ func fakeSemantixCLI(t *testing.T, dir string, outputs map[string]string) string
 	path := filepath.Join(dir, "semantix")
 	var sb strings.Builder
 	sb.WriteString("#!/bin/sh\n")
-	sb.WriteString(`if [ "$1" = "usage" ]; then` + "\n")
+	sb.WriteString(`if [ "$1" = "version" ]; then` + "\n")
+	appendEchoLinesShell(&sb, outputs["version"])
+	sb.WriteString(`elif [ "$1" = "usage" ]; then` + "\n")
 	appendEchoLinesShell(&sb, outputs["usage"])
 	sb.WriteString("else\n")
 	appendEchoLinesShell(&sb, outputs["lookup"])
@@ -61,13 +66,23 @@ func appendEchoLinesWindows(sb *strings.Builder, stdout string) {
 }
 
 const (
-	reuseUsageFixture = `{"ok":true,"command":"usage","data":{"events":3,"tokens_in":24000,"tokens_out":1200,"cache_hit_tokens":18000,"l3_reuses":2,"injected_tokens":9000,"slice_hits":7,"cost_paid_usd":0.42,"cost_no_cache_usd":1.28,"savings_usd":0.86,"savings_rate":0.6719}}`
-	reuseLookupFixture = `{"ok":true,"command":"lookup","data":[
+	reuseVersionFixture = `{"ok":true,"command":"version","data":{"version":"0.3.0"}}`
+	reuseUsageFixture   = `{"ok":true,"command":"usage","data":{"events":3,"tokens_in":24000,"tokens_out":1200,"cache_hit_tokens":18000,"l3_reuses":2,"injected_tokens":9000,"slice_hits":7,"cost_paid_usd":0.42,"cost_no_cache_usd":1.28,"savings_usd":0.86,"savings_rate":0.6719}}`
+	reuseLookupFixture  = `{"ok":true,"command":"lookup","data":[
   {"id":"s1","type":"code","scope":"project","score":0.91,"zone":"hit","source_session":"sess-a","content":"alpha"},
   {"id":"s2","type":"prompt","scope":"project","score":0.62,"zone":"grey","source_session":"sess-a","content":"beta"},
   {"id":"s3","type":"code","scope":"project","score":0.31,"zone":"miss","source_session":"sess-b","content":"gamma"}
 ]}`
 )
+
+// reuseFixtures returns the standard fake-CLI outputs map.
+func reuseFixtures() map[string]string {
+	return map[string]string{
+		"version": reuseVersionFixture,
+		"usage":   reuseUsageFixture,
+		"lookup":  reuseLookupFixture,
+	}
+}
 
 // TestSemantixReuseAggregates verifies the full binding: config gate, usage
 // summary, lookup hits, source-session aggregation, and local resolution of
@@ -76,10 +91,7 @@ func TestSemantixReuseAggregates(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("REASONIX_STATE_HOME", state)
 	root := t.TempDir()
-	bin := fakeSemantixCLI(t, root, map[string]string{
-		"usage":  reuseUsageFixture,
-		"lookup": reuseLookupFixture,
-	})
+	bin := fakeSemantixCLI(t, root, reuseFixtures())
 	toml := "[semantix]\n" +
 		"enabled = true\n" +
 		"binary = \"" + strings.ReplaceAll(bin, `\`, `\\`) + "\"\n"
@@ -95,6 +107,14 @@ func TestSemantixReuseAggregates(t *testing.T) {
 	}
 	sessPath := filepath.Join(sessDir, "sess-a.jsonl")
 	if err := os.WriteFile(sessPath, []byte("{\"role\":\"user\",\"content\":\"修复 go 测试\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The usage summary is only read once the log exists.
+	usageLog := filepath.Join(root, ".semantix", "usage.jsonl")
+	if err := os.MkdirAll(filepath.Dir(usageLog), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(usageLog, []byte("x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -143,10 +163,7 @@ func TestSemantixReuseSeedsQueryFromTab(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("REASONIX_STATE_HOME", state)
 	root := t.TempDir()
-	bin := fakeSemantixCLI(t, root, map[string]string{
-		"usage":  reuseUsageFixture,
-		"lookup": reuseLookupFixture,
-	})
+	bin := fakeSemantixCLI(t, root, reuseFixtures())
 	toml := "[semantix]\n" +
 		"enabled = true\n" +
 		"binary = \"" + strings.ReplaceAll(bin, `\`, `\\`) + "\"\n"
@@ -208,14 +225,18 @@ func TestSemantixReuseDisabled(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("REASONIX_STATE_HOME", state)
 	root := t.TempDir()
-	bin := fakeSemantixCLI(t, root, map[string]string{
-		"usage":  reuseUsageFixture,
-		"lookup": reuseLookupFixture,
-	})
+	bin := fakeSemantixCLI(t, root, reuseFixtures())
 	toml := "[semantix]\n" +
 		"enabled = false\n" +
 		"binary = \"" + strings.ReplaceAll(bin, `\`, `\\`) + "\"\n"
 	if err := os.WriteFile(filepath.Join(root, "reasonix.toml"), []byte(toml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	usageLog := filepath.Join(root, ".semantix", "usage.jsonl")
+	if err := os.MkdirAll(filepath.Dir(usageLog), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(usageLog, []byte("x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	a := &App{tabs: map[string]*WorkspaceTab{"t1": {WorkspaceRoot: root}}, activeTabID: "t1"}
@@ -225,6 +246,37 @@ func TestSemantixReuseDisabled(t *testing.T) {
 	}
 	if !view.Available || view.Usage.Events != 3 {
 		t.Errorf("Available = %v Usage = %+v, want kernel still answering", view.Available, view.Usage)
+	}
+}
+
+// TestSemantixReuseMissingUsageLogIsEmptyNotError: a healthy kernel with no
+// usage log yet (fresh project, nothing recorded) must report available with
+// a zero summary — the frontend renders the empty state, not a "kernel not
+// answering" banner.
+func TestSemantixReuseMissingUsageLogIsEmptyNotError(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("REASONIX_STATE_HOME", state)
+	root := t.TempDir()
+	bin := fakeSemantixCLI(t, root, reuseFixtures())
+	toml := "[semantix]\n" +
+		"enabled = true\n" +
+		"binary = \"" + strings.ReplaceAll(bin, `\`, `\\`) + "\"\n"
+	if err := os.WriteFile(filepath.Join(root, "reasonix.toml"), []byte(toml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{tabs: map[string]*WorkspaceTab{"t1": {WorkspaceRoot: root}}, activeTabID: "t1"}
+	view := a.SemantixReuse(SemantixReuseRequest{})
+	if !view.Available {
+		t.Errorf("Available = false, want true (kernel answered the version probe)")
+	}
+	if view.Error != "" {
+		t.Errorf("Error = %q, want empty (missing log is not a kernel failure)", view.Error)
+	}
+	if view.Usage.Events != 0 || view.Usage.SliceHits != 0 {
+		t.Errorf("Usage = %+v, want zero summary without a usage log", view.Usage)
+	}
+	if view.Hits == nil || view.Sources == nil {
+		t.Fatalf("Hits/Sources must be non-nil (JSON [] not null), got %v/%v", view.Hits, view.Sources)
 	}
 }
 

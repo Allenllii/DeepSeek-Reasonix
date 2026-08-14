@@ -168,10 +168,42 @@ func TestLookupLegacyKernel(t *testing.T) {
 }
 
 func TestLookupFailureEnvelope(t *testing.T) {
-	bad := `{"ok":false,"command":"lookup","error":{"code":2,"text":"lookup: --query is required"}}`
+	bad := `{"ok":false,"command":"lookup","error":{"code":2,"message":"lookup: --query is required"}}`
 	dir := t.TempDir()
 	_, err := Lookup(context.Background(), fakeCLI(t, dir, bad, 0), dir, "q", 5, "project")
 	if !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("Lookup err = %v, want ErrUnavailable", err)
+	}
+	if !strings.Contains(err.Error(), "--query is required") {
+		t.Fatalf("Lookup err = %q, want the CLI's failure message surfaced", err)
+	}
+}
+
+// TestUsageFailureEnvelopeOnNonZeroExit: the CLI writes the §4.2 failure
+// envelope to stdout before exiting non-zero; the client must surface its
+// message instead of the bare exit status.
+func TestUsageFailureEnvelopeOnNonZeroExit(t *testing.T) {
+	bad := `{"ok":false,"command":"usage","error":{"code":1,"message":"usage: open usage.jsonl: no such file"}}`
+	dir := t.TempDir()
+	_, err := Usage(context.Background(), fakeCLI(t, dir, bad, 1), dir, filepath.Join(dir, "usage.jsonl"))
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Usage err = %v, want ErrUnavailable", err)
+	}
+	if !strings.Contains(err.Error(), "no such file") {
+		t.Fatalf("Usage err = %q, want the failure envelope message surfaced", err)
+	}
+}
+
+func TestVersionProbesKernel(t *testing.T) {
+	dir := t.TempDir()
+	okEnvelope := `{"ok":true,"command":"version","data":{"version":"0.3.0"}}`
+	if err := Version(context.Background(), fakeCLI(t, dir, okEnvelope, 0), dir); err != nil {
+		t.Fatalf("Version: %v", err)
+	}
+	if err := Version(context.Background(), fakeCLI(t, dir, `{"ok":false,"command":"version","error":{"code":2,"message":"boom"}}`, 0), dir); err == nil {
+		t.Fatal("Version err = nil, want failure")
+	}
+	if _, err := Usage(context.Background(), filepath.Join(dir, "missing"), dir, ""); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Usage(missing binary) err = %v, want ErrUnavailable", err)
 	}
 }
